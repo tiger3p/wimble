@@ -69,13 +69,12 @@ fn runTopK(
     exact_count: bool,
     fetch_source: bool,
     capture_top10: bool,
+    verify_stored_ids: bool,
     doc_id_fid: u16,
     title_fid: u16,
     body_fid: u16,
     out: *QueryMetrics,
 ) !void {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
     var res = try reader.searchOwned(a, query, sorts, top_k, null, .{
         .exact_count = exact_count,
         .include_cursor = false,
@@ -88,8 +87,9 @@ fn runTopK(
     out.hits = res.page.hits.len;
     if (res.page.hits.len > 0) {
         out.top1_score = res.page.hits[0].score;
-        out.top1_doc_id = try readDocId(reader, arena.allocator(), res.page.hits[0], doc_id_fid);
         if (fetch_source) {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
             var fetched: u64 = 0;
             for (res.page.hits) |h| {
                 const sfs = try reader.storedFieldsEncoded(arena.allocator(), h);
@@ -101,32 +101,48 @@ fn runTopK(
             }
             out.extra = fetched;
         }
-        if (capture_top10) {
-            const n = @min(10, res.page.hits.len);
-            out.top10_len = n;
-            for (0..n) |i| {
-                out.top10_ids[i] = try readDocId(reader, arena.allocator(), res.page.hits[i], doc_id_fid);
+        if (verify_stored_ids) {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            out.top1_doc_id = try readDocId(reader, arena.allocator(), res.page.hits[0], doc_id_fid);
+            if (capture_top10) {
+                const n = @min(10, res.page.hits.len);
+                out.top10_len = n;
+                for (0..n) |i| {
+                    out.top10_ids[i] = try readDocId(reader, arena.allocator(), res.page.hits[i], doc_id_fid);
+                }
             }
         }
     }
 }
 
-fn bench(io: std.Io, a: std.mem.Allocator, warmup: usize, iters: usize, ctx: anytype, comptime func: anytype) !QueryMetrics {
+fn bench(io: std.Io, a: std.mem.Allocator, min_warmup: usize, iters: usize, ctx: anytype, comptime func: anytype) !QueryMetrics {
     var out = QueryMetrics{};
+    // Cold pass + oracle verification (resolves stored doc_id outside timed loop)
     const c0 = nowNs(io);
-    try func(ctx, &out);
+    try func(ctx, true, &out);
     out.cold_us = @intCast(@divTrunc(nowNs(io) - c0, 1000));
-    for (0..warmup) |_| try func(ctx, &out);
+
+    // Adaptive warmup: at least min_warmup calls, up to 500ms or 5000 calls (matching Tantivy & Lucene C2 JIT warmup)
+    const warmup_start = nowNs(io);
+    var w: usize = 0;
+    while (w < min_warmup or (w < 5000 and (nowNs(io) - warmup_start) < 500_000_000)) : (w += 1) {
+        try func(ctx, false, &out);
+    }
+
     const times = try a.alloc(u64, iters);
     defer a.free(times);
     var sum: u128 = 0;
+    var sink: u64 = 0;
     for (0..iters) |i| {
         const t0 = nowNs(io);
-        try func(ctx, &out);
+        try func(ctx, false, &out);
         const dt: u64 = @intCast(nowNs(io) - t0);
         times[i] = dt;
         sum += dt;
+        sink +%= out.total_hits +% out.hits +% out.extra +% @as(u32, @bitCast(@as(f32, @floatCast(out.top1_score))));
     }
+    std.mem.doNotOptimizeAway(&sink);
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     out.p50_us = @as(f64, @floatFromInt(times[iters / 2])) / 1000.0;
     const p95_idx = @min(iters - 1, @as(usize, @intFromFloat(@ceil(@as(f64, @floatFromInt(iters)) * 0.95))) - 1);
@@ -301,13 +317,13 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const runSearch = struct {
-        fn call(c: Ctx, out: *QueryMetrics) !void {
-            try runTopK(c.reader, c.a, c.query, c.sorts, c.top_k, c.exact_count, c.fetch_source, c.capture_top10, c.doc_id_fid, c.title_fid, c.body_fid, out);
+        fn call(c: Ctx, verify_stored_ids: bool, out: *QueryMetrics) !void {
+            try runTopK(c.reader, c.a, c.query, c.sorts, c.top_k, c.exact_count, c.fetch_source, c.capture_top10, verify_stored_ids, c.doc_id_fid, c.title_fid, c.body_fid, out);
         }
     }.call;
 
     const runStats = struct {
-        fn call(c: Ctx, out: *QueryMetrics) !void {
+        fn call(c: Ctx, _: bool, out: *QueryMetrics) !void {
             const r = try c.reader.aggregateStats(c.a, c.query, c.tb_fid, .{ .max_work = 500_000_000 });
             out.total_hits = r.matched_docs;
             out.has_agg = true;
@@ -319,7 +335,7 @@ pub fn main(init: std.process.Init) !void {
     }.call;
 
     const runHist = struct {
-        fn call(c: Ctx, out: *QueryMetrics) !void {
+        fn call(c: Ctx, _: bool, out: *QueryMetrics) !void {
             var r = try c.reader.aggregateHistogram(c.a, c.query, c.tb_fid, .{ .interval = .{ .integer = .{ .width = 10000 } }, .max_work = 500_000_000 });
             defer r.deinit();
             out.total_hits = r.matched_docs;
@@ -333,7 +349,7 @@ pub fn main(init: std.process.Init) !void {
         workers, ram_mb, feed_ms, commit_ms, drained_ms, segs_initial, segs_initial,
     });
     var first = true;
-    const warmup: usize = 15;
+    const warmup: usize = 30;
     const base_ctx = Ctx{ .reader = &reader, .a = a, .query = .{ .root = .match_all }, .doc_id_fid = doc_id_fid, .title_fid = title_id, .body_fid = body_id, .tb_fid = tb_id };
 
     const termNode = struct {

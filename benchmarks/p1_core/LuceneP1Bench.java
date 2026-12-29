@@ -122,22 +122,35 @@ public final class LuceneP1Bench {
 
     @FunctionalInterface
     interface QueryRunner {
-        void run(IndexSearcher s, DirectoryReader r, QueryResult out) throws IOException;
+        void run(IndexSearcher s, DirectoryReader r, boolean verifyStoredIds, QueryResult out) throws IOException;
     }
 
-    private static QueryResult benchQuery(IndexSearcher s, DirectoryReader r, int warmup, int iters, QueryRunner fn) throws IOException {
+    private static volatile long blackholeSink = 0;
+
+    private static QueryResult benchQuery(IndexSearcher s, DirectoryReader r, int minWarmup, int iters, QueryRunner fn) throws IOException {
         QueryResult res = new QueryResult();
-        // Cold pass (first execution)
+        // Cold pass + oracle verification (resolves stored doc_id outside timed loop)
         long c0 = System.nanoTime();
-        fn.run(s, r, res);
+        fn.run(s, r, true, res);
         res.coldUs = (System.nanoTime() - c0) / 1000L;
-        for (int i = 0; i < warmup; i++) fn.run(s, r, res);
+
+        // Adaptive warmup: at least minWarmup calls, up to 500ms or 5000 calls so HotSpot C2 JIT fully compiles
+        long warmupStart = System.nanoTime();
+        int w = 0;
+        while (w < minWarmup || (w < 5000 && (System.nanoTime() - warmupStart) < 500_000_000L)) {
+            fn.run(s, r, false, res);
+            w++;
+        }
+
         long[] times = new long[iters];
+        long sink = 0;
         for (int i = 0; i < iters; i++) {
             long t0 = System.nanoTime();
-            fn.run(s, r, res);
+            fn.run(s, r, false, res);
             times[i] = System.nanoTime() - t0;
+            sink += res.totalHits + res.hitCount + res.extraMetric + Float.floatToRawIntBits((float) res.top1Score);
         }
+        blackholeSink ^= sink;
         Arrays.sort(times);
         res.p50Us = times[iters / 2] / 1000.0;
         res.p95Us = times[Math.min(iters - 1, (int) Math.ceil(iters * 0.95) - 1)] / 1000.0;
@@ -148,73 +161,136 @@ public final class LuceneP1Bench {
         return res;
     }
 
-    private static void runTopK(IndexSearcher s, Query q, int k, int totalHitsThreshold, boolean fetchSource, QueryResult out) throws IOException {
+    private static final Set<String> DOC_ID_FIELD_SET = Set.of("doc_id");
+    private static final Set<String> SOURCE_FIELD_SET = Set.of("title", "body");
+
+    private static void runTopK(IndexSearcher s, Query q, int k, int totalHitsThreshold, boolean fetchSource, boolean verifyStoredIds, QueryResult out) throws IOException {
         TopScoreDocCollectorManager mgr = new TopScoreDocCollectorManager(k, totalHitsThreshold);
         TopDocs td = s.search(q, mgr);
         out.totalHits = td.totalHits.value();
         out.hitCount = td.scoreDocs.length;
         if (td.scoreDocs.length > 0) {
             out.top1Score = td.scoreDocs[0].score;
-            StoredFields sf = s.storedFields();
-            out.top1DocId = sf.document(td.scoreDocs[0].doc, Set.of("doc_id")).getField("doc_id").numericValue().longValue();
             if (fetchSource) {
+                StoredFields sf = s.storedFields();
                 long fetchedBytes = 0;
                 for (ScoreDoc sd : td.scoreDocs) {
-                    Document d = sf.document(sd.doc, Set.of("title", "body"));
+                    Document d = sf.document(sd.doc, SOURCE_FIELD_SET);
                     fetchedBytes += d.get("title").getBytes(StandardCharsets.UTF_8).length;
                     fetchedBytes += d.get("body").getBytes(StandardCharsets.UTF_8).length;
                 }
                 out.extraMetric = fetchedBytes;
             }
+            if (verifyStoredIds) {
+                StoredFields sf = s.storedFields();
+                out.top1DocId = sf.document(td.scoreDocs[0].doc, DOC_ID_FIELD_SET).getField("doc_id").numericValue().longValue();
+            }
         }
     }
 
-    private static void runSortDesc(IndexSearcher s, Query q, int k, QueryResult out) throws IOException {
-        Sort sort = new Sort(new SortField("text_bytes", SortField.Type.LONG, true), new SortField("doc_id", SortField.Type.LONG, false));
-        TopFieldCollectorManager mgr = new TopFieldCollectorManager(sort, k, Integer.MAX_VALUE);
+    private static final Sort SORT_TB_DESC = new Sort(
+        new SortField("text_bytes", SortField.Type.LONG, true),
+        new SortField("doc_id", SortField.Type.LONG, false)
+    );
+
+    private static void runSortDesc(IndexSearcher s, Query q, int k, boolean verifyStoredIds, QueryResult out) throws IOException {
+        TopFieldCollectorManager mgr = new TopFieldCollectorManager(SORT_TB_DESC, k, Integer.MAX_VALUE);
         TopFieldDocs td = s.search(q, mgr);
         out.totalHits = td.totalHits.value();
         out.hitCount = td.scoreDocs.length;
-        StoredFields sf = s.storedFields();
-        long[] ids = new long[td.scoreDocs.length];
-        for (int i = 0; i < td.scoreDocs.length; i++) {
-            ids[i] = sf.document(td.scoreDocs[i].doc, Set.of("doc_id")).getField("doc_id").numericValue().longValue();
+        if (td.scoreDocs.length > 0) {
+            out.top1Score = td.scoreDocs[0].doc;
         }
-        out.extraTop10 = ids;
-        if (ids.length > 0) out.top1DocId = ids[0];
+        if (verifyStoredIds) {
+            StoredFields sf = s.storedFields();
+            long[] ids = new long[td.scoreDocs.length];
+            for (int i = 0; i < td.scoreDocs.length; i++) {
+                ids[i] = sf.document(td.scoreDocs[i].doc, DOC_ID_FIELD_SET).getField("doc_id").numericValue().longValue();
+            }
+            out.extraTop10 = ids;
+            if (ids.length > 0) out.top1DocId = ids[0];
+        }
     }
 
-    private static void runAggStatsAndHist(IndexSearcher s, Query q, boolean hist, QueryResult out) throws IOException {
-        final long[] count = {0};
-        final long[] sum = {0};
-        final long[] min = {Long.MAX_VALUE};
-        final long[] max = {Long.MIN_VALUE};
-        final HashMap<Long, Long> buckets = hist ? new HashMap<>() : null;
-        s.search(q, new SimpleCollector() {
-            private NumericDocValues ndv;
-            @Override protected void doSetNextReader(LeafReaderContext ctx) throws IOException {
-                ndv = DocValues.getNumeric(ctx.reader(), "text_bytes");
+    static final class StatsCollector extends SimpleCollector {
+        private NumericDocValues ndv;
+        long count = 0;
+        long sum = 0;
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+
+        @Override protected void doSetNextReader(LeafReaderContext ctx) throws IOException {
+            ndv = DocValues.getNumeric(ctx.reader(), "text_bytes");
+        }
+        @Override public void collect(int doc) throws IOException {
+            if (ndv.advanceExact(doc)) {
+                long v = ndv.longValue();
+                count++;
+                sum += v;
+                if (v < min) min = v;
+                if (v > max) max = v;
             }
-            @Override public void collect(int doc) throws IOException {
-                if (ndv.advanceExact(doc)) {
-                    long v = ndv.longValue();
-                    count[0]++; sum[0] += v;
-                    if (v < min[0]) min[0] = v;
-                    if (v > max[0]) max[0] = v;
-                    if (buckets != null) {
-                        long bk = (v / 10000L) * 10000L;
-                        buckets.merge(bk, 1L, Long::sum);
-                    }
+        }
+        @Override public ScoreMode scoreMode() { return ScoreMode.COMPLETE_NO_SCORES; }
+    }
+
+    static final class DenseHistCollector extends SimpleCollector {
+        private static final int DENSE_CAP = 4096;
+        private NumericDocValues ndv;
+        long count = 0;
+        long sum = 0;
+        final long[] dense = new long[DENSE_CAP];
+        int maxDenseIdx = -1;
+        HashMap<Long, Long> overflow = null;
+
+        @Override protected void doSetNextReader(LeafReaderContext ctx) throws IOException {
+            ndv = DocValues.getNumeric(ctx.reader(), "text_bytes");
+        }
+        @Override public void collect(int doc) throws IOException {
+            if (ndv.advanceExact(doc)) {
+                long v = ndv.longValue();
+                count++;
+                sum += v;
+                long idx = Math.floorDiv(v, 10000L);
+                if (idx >= 0 && idx < DENSE_CAP) {
+                    int ii = (int) idx;
+                    dense[ii]++;
+                    if (ii > maxDenseIdx) maxDenseIdx = ii;
+                } else {
+                    if (overflow == null) overflow = new HashMap<>();
+                    overflow.merge(idx, 1L, Long::sum);
                 }
             }
-            @Override public ScoreMode scoreMode() { return ScoreMode.COMPLETE_NO_SCORES; }
-        });
-        out.totalHits = count[0];
-        out.extraMetric = sum[0];
-        if (hist) {
-            out.extraJson = String.format("{\"count\":%d,\"buckets\":%d,\"sum\":%d}", count[0], buckets.size(), sum[0]);
-        } else {
-            out.extraJson = String.format("{\"count\":%d,\"sum\":%d,\"min\":%d,\"max\":%d}", count[0], sum[0], min[0], max[0]);
+        }
+        int nonEmptyBuckets() {
+            int n = 0;
+            for (int i = 0; i <= maxDenseIdx; i++) {
+                if (dense[i] != 0) n++;
+            }
+            if (overflow != null) n += overflow.size();
+            return n;
+        }
+        @Override public ScoreMode scoreMode() { return ScoreMode.COMPLETE_NO_SCORES; }
+    }
+
+    private static void runAggStats(IndexSearcher s, Query q, boolean verify, QueryResult out) throws IOException {
+        StatsCollector c = new StatsCollector();
+        s.search(q, c);
+        out.totalHits = c.count;
+        out.extraMetric = c.sum;
+        if (verify) {
+            out.extraJson = String.format("{\"count\":%d,\"sum\":%d,\"min\":%d,\"max\":%d}", c.count, c.sum, c.min, c.max);
+        }
+    }
+
+    private static void runAggHist(IndexSearcher s, Query q, boolean verify, QueryResult out) throws IOException {
+        DenseHistCollector c = new DenseHistCollector();
+        s.search(q, c);
+        int bkts = c.nonEmptyBuckets();
+        out.totalHits = c.count;
+        out.extraMetric = bkts;
+        if (verify) {
+            out.extraJson = String.format("{\"count\":%d,\"buckets\":%d,\"sum\":%d}", c.count, bkts, c.sum);
         }
     }
 
@@ -334,39 +410,58 @@ public final class LuceneP1Bench {
                     IndexSearcher searcher = new IndexSearcher(reader);
                     // Disable Lucene cross-query LRU query cache so every query executes cleanly!
                     searcher.setQueryCache(null);
-                    int warmup = 15;
-                    LinkedHashMap<String, QueryRunner> suite = new LinkedHashMap<>();
-                    suite.put("term_low_quantum", (s, r, o) -> runTopK(s, termQ("body", "quantum"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("term_low_anarchism", (s, r, o) -> runTopK(s, termQ("body", "anarchism"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("term_low_cryptography", (s, r, o) -> runTopK(s, termQ("body", "cryptography"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("term_med_science", (s, r, o) -> runTopK(s, termQ("body", "science"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("term_med_university", (s, r, o) -> runTopK(s, termQ("body", "university"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("term_high_history_exact", (s, r, o) -> runTopK(s, termQ("body", "history"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("term_high_history_wand", (s, r, o) -> runTopK(s, termQ("body", "history"), 10, 10, false, o));
-                    suite.put("term_high_history_top100", (s, r, o) -> runTopK(s, termQ("body", "history"), 100, 100, false, o));
-                    suite.put("term_high_history_top1000", (s, r, o) -> runTopK(s, termQ("body", "history"), 1000, 1000, false, o));
-                    suite.put("and_united_states", (s, r, o) -> runTopK(s, boolAnd("body", "united", "states"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("and_world_war_century", (s, r, o) -> runTopK(s, boolAnd("body", "world", "war", "century"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("and_us_mil_hist", (s, r, o) -> runTopK(s, boolAnd("body", "united", "states", "military", "history"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("or_quantum_physics_exact", (s, r, o) -> runTopK(s, boolOr("body", "quantum", "physics"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("or_4term_exact", (s, r, o) -> runTopK(s, boolOr("body", "science", "history", "philosophy", "economy"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("or_4term_wand", (s, r, o) -> runTopK(s, boolOr("body", "science", "history", "philosophy", "economy"), 10, 10, false, o));
-                    suite.put("and_not_us_football", (s, r, o) -> runTopK(s, boolAndNot("body", new String[]{"united", "states"}, "football"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("phrase0_united_states", (s, r, o) -> runTopK(s, phraseQ("body", 0, "united", "states"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("phrase0_world_war", (s, r, o) -> runTopK(s, phraseQ("body", 0, "world", "war"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("phrase0_history_of", (s, r, o) -> runTopK(s, phraseQ("body", 0, "history", "of"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("phrase2_united_states", (s, r, o) -> runTopK(s, phraseQ("body", 2, "united", "states"), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("prefix_scien", (s, r, o) -> runTopK(s, new PrefixQuery(new Term("body", "scien")), 10, Integer.MAX_VALUE, false, o));
-                    suite.put("fuzzy1_histry", (s, r, o) -> runTopK(s, new FuzzyQuery(new Term("body", "histry"), 1, 0, 1024, false), 10, Integer.MAX_VALUE, false, o));
-                    Query rangeHist = new BooleanQuery.Builder()
-                        .add(termQ("body", "history"), BooleanClause.Occur.MUST)
+                    int warmup = 30;
+                    Query qQuantum = termQ("body", "quantum");
+                    Query qAnarchism = termQ("body", "anarchism");
+                    Query qCrypto = termQ("body", "cryptography");
+                    Query qScience = termQ("body", "science");
+                    Query qUniv = termQ("body", "university");
+                    Query qHistory = termQ("body", "history");
+                    Query qAndUs = boolAnd("body", "united", "states");
+                    Query qAndWwc = boolAnd("body", "world", "war", "century");
+                    Query qAnd4 = boolAnd("body", "united", "states", "military", "history");
+                    Query qOr2 = boolOr("body", "quantum", "physics");
+                    Query qOr4 = boolOr("body", "science", "history", "philosophy", "economy");
+                    Query qAndNot = boolAndNot("body", new String[]{"united", "states"}, "football");
+                    Query qPhUs0 = phraseQ("body", 0, "united", "states");
+                    Query qPhWw0 = phraseQ("body", 0, "world", "war");
+                    Query qPhHo0 = phraseQ("body", 0, "history", "of");
+                    Query qPhUs2 = phraseQ("body", 2, "united", "states");
+                    Query qPrefix = new PrefixQuery(new Term("body", "scien"));
+                    Query qFuzzy = new FuzzyQuery(new Term("body", "histry"), 1, 0, 1024, false, MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE);
+                    Query qRangeHist = new BooleanQuery.Builder()
+                        .add(qHistory, BooleanClause.Occur.MUST)
                         .add(LongPoint.newRangeQuery("text_bytes", 20000L, Long.MAX_VALUE), BooleanClause.Occur.FILTER)
                         .build();
-                    suite.put("range_and_term", (s, r, o) -> runTopK(s, rangeHist, 10, Integer.MAX_VALUE, false, o));
-                    suite.put("sort_tb_desc", (s, r, o) -> runSortDesc(s, termQ("body", "history"), 10, o));
-                    suite.put("fetch_top10_source", (s, r, o) -> runTopK(s, termQ("body", "history"), 10, Integer.MAX_VALUE, true, o));
-                    suite.put("agg_stats_history", (s, r, o) -> runAggStatsAndHist(s, termQ("body", "history"), false, o));
-                    suite.put("agg_hist_history", (s, r, o) -> runAggStatsAndHist(s, termQ("body", "history"), true, o));
+
+                    LinkedHashMap<String, QueryRunner> suite = new LinkedHashMap<>();
+                    suite.put("term_low_quantum", (s, r, v, o) -> runTopK(s, qQuantum, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("term_low_anarchism", (s, r, v, o) -> runTopK(s, qAnarchism, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("term_low_cryptography", (s, r, v, o) -> runTopK(s, qCrypto, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("term_med_science", (s, r, v, o) -> runTopK(s, qScience, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("term_med_university", (s, r, v, o) -> runTopK(s, qUniv, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("term_high_history_exact", (s, r, v, o) -> runTopK(s, qHistory, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("term_high_history_wand", (s, r, v, o) -> runTopK(s, qHistory, 10, 10, false, v, o));
+                    suite.put("term_high_history_top100", (s, r, v, o) -> runTopK(s, qHistory, 100, 100, false, v, o));
+                    suite.put("term_high_history_top1000", (s, r, v, o) -> runTopK(s, qHistory, 1000, 1000, false, v, o));
+                    suite.put("and_united_states", (s, r, v, o) -> runTopK(s, qAndUs, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("and_world_war_century", (s, r, v, o) -> runTopK(s, qAndWwc, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("and_us_mil_hist", (s, r, v, o) -> runTopK(s, qAnd4, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("or_quantum_physics_exact", (s, r, v, o) -> runTopK(s, qOr2, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("or_4term_exact", (s, r, v, o) -> runTopK(s, qOr4, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("or_4term_wand", (s, r, v, o) -> runTopK(s, qOr4, 10, 10, false, v, o));
+                    suite.put("and_not_us_football", (s, r, v, o) -> runTopK(s, qAndNot, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("phrase0_united_states", (s, r, v, o) -> runTopK(s, qPhUs0, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("phrase0_world_war", (s, r, v, o) -> runTopK(s, qPhWw0, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("phrase0_history_of", (s, r, v, o) -> runTopK(s, qPhHo0, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("phrase2_united_states", (s, r, v, o) -> runTopK(s, qPhUs2, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("prefix_scien", (s, r, v, o) -> runTopK(s, qPrefix, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("fuzzy1_histry", (s, r, v, o) -> runTopK(s, qFuzzy, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("range_and_term", (s, r, v, o) -> runTopK(s, qRangeHist, 10, Integer.MAX_VALUE, false, v, o));
+                    suite.put("sort_tb_desc", (s, r, v, o) -> runSortDesc(s, qHistory, 10, v, o));
+                    suite.put("fetch_top10_source", (s, r, v, o) -> runTopK(s, qHistory, 10, Integer.MAX_VALUE, true, v, o));
+                    suite.put("agg_stats_history", (s, r, v, o) -> runAggStats(s, qHistory, v, o));
+                    suite.put("agg_hist_history", (s, r, v, o) -> runAggHist(s, qHistory, v, o));
 
                     StringBuilder sb = new StringBuilder();
                     sb.append(String.format("{\"engine\":\"lucene_1052\",\"workers\":%d,\"ram_mb\":%.0f,\"force_merge\":%s,\"feed_ms\":%d,\"commit_ms\":%d,\"drained_ms\":%d,\"force_merge_ms\":%d,\"segs_initial\":%d,\"segs_final\":%d,\"queries\":{",

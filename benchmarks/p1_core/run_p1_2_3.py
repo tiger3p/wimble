@@ -28,12 +28,13 @@ parse_time_l = bc.parse_time_l
 
 WIMBLE_BIN = os.path.join(FIXTURE_DIR, "wimble_p1_bench")
 TANTIVY_BIN = os.path.join(REPO, "benchmarks/p1_core/tantivy_p1/target/release/tantivy-p1-bench")
-JAVA_BIN = os.path.join(REPO, ".work/comparison/elasticsearch-9.5.6/jdk.app/Contents/Home/bin/java")
-ES_LIB = os.path.join(REPO, ".work/comparison/elasticsearch-9.5.6/lib")
+ES_HOME = os.environ.get("WIMBLE_ES_HOME", os.path.join(REPO, ".work/comparison/elasticsearch-9.5.6"))
+JAVA_BIN = os.path.join(ES_HOME, "jdk.app/Contents/Home/bin/java")
+ES_LIB = os.path.join(ES_HOME, "lib")
 LUCENE_CLASSES = os.path.join(FIXTURE_DIR, "lucene-classes")
 LUCENE_CP = ":".join([LUCENE_CLASSES] + sorted(glob.glob(os.path.join(ES_LIB, "lucene-*.jar"))))
 
-DOC_COUNT = 127284
+DOC_COUNT = 127274
 
 
 def dir_bytes(path):
@@ -222,8 +223,11 @@ def validate_search_payload(payload, oracle):
 
 
 def main():
+    global DOC_COUNT
     with open(ORACLE_PATH) as f:
         oracle = json.load(f)
+    if "docs" in oracle:
+        DOC_COUNT = int(oracle["docs"])
 
     results = {
         "meta": {

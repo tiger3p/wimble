@@ -5,7 +5,7 @@ use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::agg_result::{AggregationResult, BucketEntries, MetricResult};
 use tantivy::aggregation::AggregationCollector;
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{AllQuery, BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery, RegexQuery, TermQuery};
+use tantivy::query::{AllQuery, BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery};
 use tantivy::schema::*;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{Index, Order, ReloadPolicy, Searcher, Term};
@@ -66,25 +66,41 @@ struct QueryMetrics {
     agg_json: Option<String>,
 }
 
-fn bench_q<F: FnMut(&mut QueryMetrics) -> tantivy::Result<()>>(warmup: usize, iters: usize, mut f: F) -> tantivy::Result<QueryMetrics> {
+fn bench_q<F: FnMut(bool, &mut QueryMetrics) -> tantivy::Result<()>>(min_warmup: usize, iters: usize, mut f: F) -> tantivy::Result<QueryMetrics> {
     let mut m = QueryMetrics {
         total_hits: 0, hits: 0, top1_doc_id: -1, top1_score: 0.0, extra: 0,
         cold_us: 0, p50_us: 0.0, p95_us: 0.0, p99_us: 0.0, mean_us: 0.0,
         top10_ids: Vec::new(), agg_json: None,
     };
+    // Cold pass + oracle verification (resolves stored doc_id outside timed loop)
     let c0 = Instant::now();
-    f(&mut m)?;
+    f(true, &mut m)?;
     m.cold_us = c0.elapsed().as_micros() as u64;
-    for _ in 0..warmup { f(&mut m)?; }
+
+    // Adaptive warmup: at least min_warmup calls, up to 500ms or 5000 calls (matching Wimble & Lucene)
+    let warmup_start = Instant::now();
+    let mut w: usize = 0;
+    while w < min_warmup || (w < 5000 && warmup_start.elapsed().as_millis() < 500) {
+        f(false, &mut m)?;
+        w += 1;
+    }
+
     let mut times = Vec::with_capacity(iters);
     let mut sum_ns: u128 = 0;
+    let mut sink: u64 = 0;
     for _ in 0..iters {
         let t0 = Instant::now();
-        f(&mut m)?;
+        f(false, &mut m)?;
         let ns = t0.elapsed().as_nanos() as u64;
         times.push(ns);
         sum_ns += ns as u128;
+        sink = sink
+            .wrapping_add(m.total_hits)
+            .wrapping_add(m.hits as u64)
+            .wrapping_add(m.extra)
+            .wrapping_add((m.top1_score as f32).to_bits() as u64);
     }
+    std::hint::black_box(sink);
     times.sort_unstable();
     m.p50_us = times[iters / 2] as f64 / 1000.0;
     let p95_idx = ((iters as f64 * 0.95).ceil() as usize).saturating_sub(1).min(iters - 1);
@@ -101,6 +117,7 @@ fn run_topk(
     k: usize,
     exact: bool,
     fetch_source: bool,
+    verify_stored_ids: bool,
     doc_id_f: Field,
     title_f: Field,
     body_f: Field,
@@ -118,8 +135,6 @@ fn run_topk(
     out.hits = hits.len();
     if let Some(&(score, addr)) = hits.first() {
         out.top1_score = score as f64;
-        let doc: TantivyDocument = s.doc(addr)?;
-        out.top1_doc_id = doc.get_first(doc_id_f).and_then(|v| v.as_u64()).map(|v| v as i64).unwrap_or(-1);
         if fetch_source {
             let mut bytes: u64 = 0;
             for &(_, a) in &hits {
@@ -128,6 +143,10 @@ fn run_topk(
                 if let Some(b) = d.get_first(body_f).and_then(|v| v.as_str()) { bytes += b.len() as u64; }
             }
             out.extra = bytes;
+        }
+        if verify_stored_ids {
+            let doc: TantivyDocument = s.doc(addr)?;
+            out.top1_doc_id = doc.get_first(doc_id_f).and_then(|v| v.as_u64()).map(|v| v as i64).unwrap_or(-1);
         }
     }
     Ok(())
@@ -210,7 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(p)
     };
 
-    let warmup = 15;
+    let warmup = 30;
     let mut out = format!(
         r#"{{"engine":"tantivy_0270","workers":{},"ram_mb":{},"feed_ms":{},"commit_ms":{},"drained_ms":{},"segs_initial":{},"segs_final":{},"queries":{{"#,
         workers, ram_mb, feed_ms, commit_ms, drained_ms, segs_initial, segs_initial
@@ -245,29 +264,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("term_high_history_top1000", "history", 1000, false),
     ] {
         let q = tq(term);
-        emit(name, bench_q(warmup, iters, |m| run_topk(&searcher, q.as_ref(), k, exact, false, doc_id_f, title_f, body_f, m))?);
+        emit(name, bench_q(warmup, iters, |v, m| run_topk(&searcher, q.as_ref(), k, exact, false, v, doc_id_f, title_f, body_f, m))?);
     }
 
     // 10-16: Boolean AND / OR / NOT
     {
         let q_us = BooleanQuery::new(vec![(Occur::Must, tq("united")), (Occur::Must, tq("states"))]);
-        emit("and_united_states", bench_q(warmup, iters, |m| run_topk(&searcher, &q_us, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("and_united_states", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_us, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_wwc = BooleanQuery::new(vec![(Occur::Must, tq("world")), (Occur::Must, tq("war")), (Occur::Must, tq("century"))]);
-        emit("and_world_war_century", bench_q(warmup, iters, |m| run_topk(&searcher, &q_wwc, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("and_world_war_century", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_wwc, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_4 = BooleanQuery::new(vec![(Occur::Must, tq("united")), (Occur::Must, tq("states")), (Occur::Must, tq("military")), (Occur::Must, tq("history"))]);
-        emit("and_us_mil_hist", bench_q(warmup, iters, |m| run_topk(&searcher, &q_4, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("and_us_mil_hist", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_4, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_or2 = BooleanQuery::new(vec![(Occur::Should, tq("quantum")), (Occur::Should, tq("physics"))]);
-        emit("or_quantum_physics_exact", bench_q(warmup, iters, |m| run_topk(&searcher, &q_or2, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("or_quantum_physics_exact", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_or2, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_or4 = BooleanQuery::new(vec![(Occur::Should, tq("science")), (Occur::Should, tq("history")), (Occur::Should, tq("philosophy")), (Occur::Should, tq("economy"))]);
-        emit("or_4term_exact", bench_q(warmup, iters, |m| run_topk(&searcher, &q_or4, 10, true, false, doc_id_f, title_f, body_f, m))?);
-        emit("or_4term_wand", bench_q(warmup, iters, |m| run_topk(&searcher, &q_or4, 10, false, false, doc_id_f, title_f, body_f, m))?);
+        emit("or_4term_exact", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_or4, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
+        emit("or_4term_wand", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_or4, 10, false, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_not = BooleanQuery::new(vec![(Occur::Must, tq("united")), (Occur::Must, tq("states")), (Occur::MustNot, tq("football"))]);
-        emit("and_not_us_football", bench_q(warmup, iters, |m| run_topk(&searcher, &q_not, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("and_not_us_football", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_not, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
     }
 
     // 17-20: Phrase
@@ -278,16 +297,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("phrase2_united_states", vec!["united", "states"], 2),
     ] {
         let q = pq(&terms, slop);
-        emit(name, bench_q(warmup, iters, |m| run_topk(&searcher, q.as_ref(), 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit(name, bench_q(warmup, iters, |v, m| run_topk(&searcher, q.as_ref(), 10, true, false, v, doc_id_f, title_f, body_f, m))?);
     }
 
-    // 21-22: Prefix (RegexQuery "scien.*") & Fuzzy
+    // 21-22: Prefix (direct SSTable RangeQuery ["scien", "scieo")) & Fuzzy
     {
-        let q_pre = RegexQuery::from_pattern("scien.*", body_f)?;
-        emit("prefix_scien", bench_q(warmup, iters, |m| run_topk(&searcher, &q_pre, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        let q_pre = RangeQuery::new(
+            Bound::Included(Term::from_field_text(body_f, "scien")),
+            Bound::Excluded(Term::from_field_text(body_f, "scieo")),
+        );
+        emit("prefix_scien", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_pre, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_fuz = FuzzyTermQuery::new(Term::from_field_text(body_f, "histry"), 1, false);
-        emit("fuzzy1_histry", bench_q(warmup, iters, |m| run_topk(&searcher, &q_fuz, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("fuzzy1_histry", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_fuz, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
     }
 
     // 23-25: Range+Term, Sort desc, Stored fetch
@@ -296,46 +318,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Occur::Must, tq("history")),
             (Occur::Must, Box::new(RangeQuery::new(Bound::Included(Term::from_field_i64(tb_f, 20000)), Bound::Unbounded))),
         ]);
-        emit("range_and_term", bench_q(warmup, iters, |m| run_topk(&searcher, &q_rng, 10, true, false, doc_id_f, title_f, body_f, m))?);
+        emit("range_and_term", bench_q(warmup, iters, |v, m| run_topk(&searcher, &q_rng, 10, true, false, v, doc_id_f, title_f, body_f, m))?);
 
         let q_hist = tq("history");
-        emit("sort_tb_desc", bench_q(warmup, iters, |m| {
+        emit("sort_tb_desc", bench_q(warmup, iters, |v, m| {
             let (hits, total) = searcher.search(q_hist.as_ref(), &(TopDocs::with_limit(10).order_by_fast_field::<i64>("text_bytes", Order::Desc), Count))?;
             m.total_hits = total as u64;
             m.hits = hits.len();
-            m.top10_ids.clear();
-            for &(_, addr) in &hits {
-                let d: TantivyDocument = searcher.doc(addr)?;
-                let id = d.get_first(doc_id_f).and_then(|v| v.as_u64()).map(|v| v as i64).unwrap_or(-1);
-                m.top10_ids.push(id);
+            if let Some(&(val, _)) = hits.first() {
+                m.top1_score = val.unwrap_or(0) as f64;
             }
-            if let Some(&id) = m.top10_ids.first() { m.top1_doc_id = id; }
+            if v {
+                m.top10_ids.clear();
+                for &(_, addr) in &hits {
+                    let d: TantivyDocument = searcher.doc(addr)?;
+                    let id = d.get_first(doc_id_f).and_then(|x| x.as_u64()).map(|x| x as i64).unwrap_or(-1);
+                    m.top10_ids.push(id);
+                }
+                if let Some(&id) = m.top10_ids.first() { m.top1_doc_id = id; }
+            }
             Ok(())
         })?);
 
-        emit("fetch_top10_source", bench_q(warmup, iters, |m| run_topk(&searcher, q_hist.as_ref(), 10, true, true, doc_id_f, title_f, body_f, m))?);
+        emit("fetch_top10_source", bench_q(warmup, iters, |v, m| run_topk(&searcher, q_hist.as_ref(), 10, true, true, v, doc_id_f, title_f, body_f, m))?);
 
-        // 26-27: Aggregations (stats & histogram)
+        // 26-27: Aggregations (stats & histogram) — construct collector once outside timed loop
         let stats_req: Aggregations = serde_json::from_str(r#"{"tb_stats":{"stats":{"field":"text_bytes"}}}"#)?;
-        emit("agg_stats_history", bench_q(warmup, iters, |m| {
-            let agg_res = searcher.search(q_hist.as_ref(), &AggregationCollector::from_aggs(stats_req.clone(), Default::default()))?;
+        let stats_collector = AggregationCollector::from_aggs(stats_req, Default::default());
+        emit("agg_stats_history", bench_q(warmup, iters, |v, m| {
+            let agg_res = searcher.search(q_hist.as_ref(), &stats_collector)?;
             if let Some(AggregationResult::MetricResult(MetricResult::Stats(st))) = agg_res.0.get("tb_stats") {
                 m.total_hits = st.count;
-                m.agg_json = Some(format!(r#"{{"count":{},"sum":{:.0},"min":{:.0},"max":{:.0}}}"#, st.count, st.sum, st.min.unwrap_or(0.0), st.max.unwrap_or(0.0)));
+                m.extra = st.sum as u64;
+                if v {
+                    m.agg_json = Some(format!(r#"{{"count":{},"sum":{:.0},"min":{:.0},"max":{:.0}}}"#, st.count, st.sum, st.min.unwrap_or(0.0), st.max.unwrap_or(0.0)));
+                }
             }
             Ok(())
         })?);
 
         let hist_req: Aggregations = serde_json::from_str(r#"{"tb_hist":{"histogram":{"field":"text_bytes","interval":10000.0,"min_doc_count":1}}}"#)?;
-        emit("agg_hist_history", bench_q(warmup, iters, |m| {
-            let agg_res = searcher.search(q_hist.as_ref(), &AggregationCollector::from_aggs(hist_req.clone(), Default::default()))?;
+        let hist_collector = AggregationCollector::from_aggs(hist_req, Default::default());
+        emit("agg_hist_history", bench_q(warmup, iters, |v, m| {
+            let agg_res = searcher.search(q_hist.as_ref(), &hist_collector)?;
             if let Some(AggregationResult::BucketResult(tantivy::aggregation::agg_result::BucketResult::Histogram { buckets })) = agg_res.0.get("tb_hist") {
                 let (cnt, bkts) = match buckets {
-                    BucketEntries::Vec(v) => (v.iter().map(|b| b.doc_count).sum::<u64>(), v.len()),
+                    BucketEntries::Vec(vec) => (vec.iter().map(|b| b.doc_count).sum::<u64>(), vec.len()),
                     BucketEntries::HashMap(hm) => (hm.values().map(|b| b.doc_count).sum::<u64>(), hm.len()),
                 };
                 m.total_hits = cnt;
-                m.agg_json = Some(format!(r#"{{"count":{},"buckets":{}}}"#, cnt, bkts));
+                m.extra = bkts as u64;
+                if v {
+                    m.agg_json = Some(format!(r#"{{"count":{},"buckets":{}}}"#, cnt, bkts));
+                }
             }
             Ok(())
         })?);
