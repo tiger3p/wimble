@@ -6,7 +6,7 @@ Single-shard embedded indexing and search benchmarks comparing **Wimble**, **Tan
 
 Benchmark harnesses live in [`benchmarks/p1_core/`](../benchmarks/p1_core/) and [`benchmarks/embedded-wiki/`](../benchmarks/embedded-wiki/). CI compiles the Zig benchmark targets on every push via `zig build check-benchmarks`.
 
-## Environment and Fairness Rules
+## Environment and Setup
 
 - **Machine**: Apple M1 (8 cores: 4P + 4E), 16 GiB RAM, macOS, local NVMe SSD, interleaved sequential runs on an idle machine
 - **Engines**:
@@ -14,13 +14,12 @@ Benchmark harnesses live in [`benchmarks/p1_core/`](../benchmarks/p1_core/) and 
   - **Tantivy `0.27.0`** (Rust `--release`)
   - **Apache Lucene `10.5.2`** (JDK with `-Xms2g -Xmx2g`, `--add-modules jdk.incubator.vector`, query cache disabled)
 - **Shared corpus & schema**: Identical 127,284 articles (`1.75 GB` UTF-8 body), identical ASCII whitespace + lowercase analyzer, identical stored fields, term frequencies, positions, and fast/numeric docvalues.
-- **Harness parity**:
-  - For all 26 non-fetch queries, stored-field `doc_id` extraction runs **outside** the timed loop (verification pass only) so stored-block decompression never distorts pure search, sort, or aggregation latency. Only `fetch_top10_source` reads stored `title` and `body` inside the timer (once per hit).
-  - All three engines use the same adaptive warmup (at least 30 calls, continuing up to 500 ms or 5,000 calls) before timing 100 iterations, giving HotSpot C2 JIT enough invocations to settle.
-  - Query objects and collectors are constructed outside the timed loop in all three engines.
-  - Lucene uses a primitive `long[]` dense bucket array (with map overflow fallback) for `agg_hist_history` instead of boxed `HashMap<Long, Long>`, and `MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE` on `FuzzyQuery` to match Wimble and Tantivy's constant-score fuzzy semantics.
-  - Tantivy uses `RangeQuery` (`["scien", "scieo")`) for direct SSTable prefix range seeks on `prefix_scien`, and reuses preconstructed `AggregationCollector` instances.
-  - Note on `sort_tb_desc`: Wimble and Lucene sort by two keys (`text_bytes DESC, doc_id ASC`), while Tantivy's fast-field collector sorts by one key (`text_bytes DESC`).
+- **Execution details**:
+  - For the 26 non-fetch queries, stored-field `doc_id` verification runs outside the timed loop. Only `fetch_top10_source` reads stored `title` and `body` inside the timer (once per hit).
+  - All three engines warm up for at least 30 calls (up to 500 ms or 5,000 calls) before timing 100 iterations, with query objects and collectors created outside the loop.
+  - Lucene uses a primitive `long[]` bucket array (with map overflow fallback) for `agg_hist_history`, and `MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE` for `fuzzy1_histry`.
+  - Tantivy uses `RangeQuery` (`["scien", "scieo")`) for `prefix_scien` and reuses preconstructed `AggregationCollector` instances.
+  - For `sort_tb_desc`, Wimble and Lucene sort by two keys (`text_bytes DESC, doc_id ASC`), while Tantivy's fast-field collector sorts by one key (`text_bytes DESC`).
 
 ## Indexing and Dynamic Updates
 

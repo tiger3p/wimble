@@ -6,7 +6,7 @@
 
 벤치마크 코드는 [`benchmarks/p1_core/`](../benchmarks/p1_core/)와 [`benchmarks/embedded-wiki/`](../benchmarks/embedded-wiki/)에 있으며, CI에서 `zig build check-benchmarks`로 Zig 벤치마크 컴파일 상태를 계속 확인합니다.
 
-## 측정 환경과 공정성 기준
+## 측정 환경과 조건
 
 - **장비**: Apple M1 (8코어: 성능 4 + 효율 4), 16 GiB RAM, macOS, 로컬 NVMe SSD, 유휴 상태에서 엔진별 순차 인터리빙 실행
 - **비교 엔진**:
@@ -14,13 +14,12 @@
   - **Tantivy `0.27.0`** (Rust `--release`)
   - **Apache Lucene `10.5.2`** (JDK `-Xms2g -Xmx2g`, `--add-modules jdk.incubator.vector`, 쿼리 캐시 비활성화)
 - **동일 데이터와 스키마**: 동일한 127,284건(`1.75 GB` UTF-8 본문), 동일한 ASCII 공백 분할 + 소문자 분석기, 동일한 저장 필드·빈도·위치·숫자 docvalues 구성.
-- **하네스 공정성 규칙**:
-  - 원문 조회(`fetch_top10_source`)를 제외한 26개 질의에서는 오라클 검증용 Stored Field `doc_id` 읽기를 **타이머 밖(검증 패스 1회)**으로 분리해, 압축 블록 해제 비용이 순수 검색·정렬·집계 지연에 섞이지 않게 했습니다. `fetch_top10_source`만 타이머 안에서 상위 10건의 `title`·`body` 원문을 1회씩 복원합니다.
-  - 3개 엔진 모두 동일한 적응형 워밍업(최소 30회, 최대 500 ms 또는 5,000회 도달까지)을 거친 뒤 100회 본측정을 수행해, HotSpot C2 JIT 컴파일이 충분히 완료된 상태에서 측정했습니다.
-  - 쿼리 객체와 수집기는 3개 엔진 모두 타이머 루프 밖에서 미리 생성합니다.
-  - Lucene의 `agg_hist_history`는 오토박싱 `HashMap<Long, Long>` 대신 원시 `long[]` 밀집 버킷 배열(범위 밖만 맵 폴백)을 사용하고, `FuzzyQuery`도 Wimble·Tantivy와 동일하게 상수 점수(`MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE`)를 사용합니다.
-  - Tantivy의 `prefix_scien`은 정규식 전체 스캔 대신 SSTable 직접 범위 탐색인 `RangeQuery(["scien", "scieo"))`를 사용하고, `AggregationCollector`를 루프 밖에서 1회 생성해 재사용합니다.
-  - `sort_tb_desc` 참고: Wimble과 Lucene은 2키 정렬(`text_bytes DESC, doc_id ASC`), Tantivy는 Fast Field 1키 정렬(`text_bytes DESC`)입니다.
+- **실행 조건**:
+  - `fetch_top10_source`를 제외한 26개 질의에서는 검증용 Stored Field `doc_id` 읽기를 타이머 밖에서 수행하고, `fetch_top10_source`만 타이머 안에서 상위 10건의 `title`·`body` 원문을 1회씩 복원합니다.
+  - 3개 엔진 모두 최소 30회(최대 500 ms 또는 5,000회) 워밍업 뒤 100회 본측정을 수행하며, 쿼리 객체와 수집기는 루프 밖에서 생성합니다.
+  - Lucene은 `agg_hist_history`에 원시 `long[]` 버킷 배열(범위 밖만 맵 폴백)을, `fuzzy1_histry`에 `MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE`를 사용합니다.
+  - Tantivy는 `prefix_scien`에 `RangeQuery(["scien", "scieo"))`를 사용하고 `AggregationCollector`를 루프 밖에서 1회 생성합니다.
+  - `sort_tb_desc`는 Wimble·Lucene이 2키 정렬(`text_bytes DESC, doc_id ASC`), Tantivy가 Fast Field 1키 정렬(`text_bytes DESC`)입니다.
 
 ## 색인과 동적 갱신
 
