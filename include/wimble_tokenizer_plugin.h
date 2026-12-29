@@ -2,7 +2,7 @@
  * Wimble External Tokenizer Plugin C ABI (v1)
  *
  * Trusted operator-configured dynamic tokenizer plugins (.so / .dylib) loaded
- * strictly inside the Burnish product layer (`src/product/analysis/tokenizer_plugin.zig`).
+ * by a host application or server outside `src/core/`.
  * `src/core/` never links libc or dlopen.
  *
  * Required exported symbol:

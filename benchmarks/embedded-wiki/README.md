@@ -1,6 +1,6 @@
 # 위키 임베디드 텍스트 색인 비교
 
-같은 위키 문서의 제목·본문을 파일에 저장하고 단어 빈도·위치를 색인한다. 입력은 `tools/wiki/prepare.mjs`의 JSONL이다. 준비 단계가 두 필드를 UTF-8로 추출하고 원문에서 검색 정답을 센다. 레코드 형식은 제목·본문 길이(각각 4바이트 little-endian), 제목, 본문 순이다.
+같은 위키 문서의 제목·본문을 파일에 저장하고 단어 빈도·위치를 색인한다. 입력은 각 행이 `{"mutation": {"body": {"fields": {"title": "...", "body": "..."}}}}` 형태인 JSONL이며, `benchmarks/embedded-wiki/prepare.mjs`가 두 필드를 UTF-8 바이너리로 추출하고 원문에서 검색 정답을 센다. 레코드 형식은 제목·본문 길이(각각 4바이트 little-endian), 제목, 본문 순이다.
 
 두 엔진의 분석 규칙은 ASCII 공백 분할과 ASCII 소문자 변환이다. Tantivy는 기존 네이티브 벤치의 분석기와 의존성 버전을 사용한다. Zig는 현재 브랜치의 공개 임베디드 `wimble.Schema`·`wimble.IndexWriter`·`wimble.IndexReader`·`wimble.Query`를 사용한다. 각 엔진의 기본 세그먼트 병합 정책을 적용한다. 색인 작업자는 하나이고 Writer의 메모리 기준값은 64MiB다. Tantivy의 문서 공급·병합 스레드도 프로세스 CPU에 포함된다.
 

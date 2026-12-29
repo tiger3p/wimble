@@ -6,8 +6,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import bench_common as bc
 
 REPO = bc.REPO_ROOT
-FIXTURE = os.environ.get("BURNISH_P1_WIKI_FIXTURE", "/tmp/p1_embedded_wiki/wiki.bin")
-MANIFEST = os.environ.get("BURNISH_P1_WIKI_MANIFEST", "/tmp/p1_embedded_wiki/manifest.json")
+FIXTURE = os.environ.get("WIMBLE_P1_WIKI_FIXTURE", "/tmp/p1_embedded_wiki/wiki.bin")
+MANIFEST = os.environ.get("WIMBLE_P1_WIKI_MANIFEST", "/tmp/p1_embedded_wiki/manifest.json")
 OUT_JSON = bc.default_out("p1_1_results.json")
 
 ES_LIB = os.path.join(REPO, ".work/comparison/elasticsearch-9.5.6/lib")

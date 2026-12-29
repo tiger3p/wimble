@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import bench_common as bc
 
 REPO = bc.REPO_ROOT
-FIXTURE_DIR = os.environ.get("BURNISH_P1_FIXTURE_DIR", "/tmp/p1_core_articles")
+FIXTURE_DIR = os.environ.get("WIMBLE_P1_FIXTURE_DIR", "/tmp/p1_core_articles")
 ARTICLES_BIN = os.path.join(FIXTURE_DIR, "articles.bin")
 ORACLE_PATH = os.path.join(FIXTURE_DIR, "oracle.json")
 OUT_JSON = bc.default_out("p1_2_3_results.json")
