@@ -206,6 +206,8 @@ zig build test-bmo-ko -Dbmo_ko=true
 
 질문, 버그 제보, 작은 개선 PR 모두 환영합니다. 자세한 내용은 [`CONTRIBUTING.md`](CONTRIBUTING.md)를 참고해 주세요.
 
+*개발 참고: 이 프로젝트는 AI 코딩 도구의 도움을 받아 개발했으며, 설계 판단과 테스트·벤치마크 검증은 작성자가 직접 검토하고 실행했습니다.*
+
 ---
 
 ## 라이선스

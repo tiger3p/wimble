@@ -206,6 +206,8 @@ zig build test-bmo-ko -Dbmo_ko=true
 
 Bug reports, questions, and pull requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) to get started.
 
+*Development note: Built with AI coding assistance; design decisions, tests, and benchmarks are reviewed and run by the author.*
+
 ---
 
 ## License

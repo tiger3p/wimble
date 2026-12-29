@@ -24,6 +24,10 @@ zig build test --summary all
 (cd examples/quickstart && zig build run)
 ```
 
+## AI Assistance
+
+If you used AI coding tools while preparing a pull request, please mention it in the PR description and ensure you understand and have tested every line you submit.
+
 ## License
 
 By contributing to Wimble, you agree that your contributions will be licensed under the [MIT License](LICENSE).
