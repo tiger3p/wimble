@@ -29,14 +29,15 @@ jobs:
       - name: Build install artifacts (pure Zig, zero C deps)
         run: zig build
 
-      - name: Run full Wimble test suite
+      - name: Run full Wimble test suite and pure-Zig examples
         run: zig build test --summary all
 
       - name: Verify standalone quickstart package
         working-directory: examples/quickstart
         run: zig build run
 
-      - name: Verify optional bmo-ko integration & C ABI plugin
+      - name: Verify optional bmo-ko integration, example, and C ABI plugin
         run: |
           zig build bmo-ko-plugin -Dbmo_ko=true --summary all
           zig build test-bmo-ko -Dbmo_ko=true --summary all
+          zig build run-example-korean-bmo-ko -Dbmo_ko=true --summary all

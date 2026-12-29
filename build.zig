@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "share/licenses/wimble/mecab-ko-zig/third_party/licenses",
     });
 
-    // Optional `bmo-ko` integration (lazy: never fetched or linked unless `-Dbmo-ko=true`).
+    // Optional `bmo-ko` integration (lazy: never fetched or linked unless `-Dbmo_ko=true`).
     if (enable_bmo_ko) {
         if (b.lazyDependency("bmo_ko", .{
             .target = target,
@@ -149,6 +149,23 @@ pub fn build(b: *std.Build) void {
                 run_bmo_tests.step.dependOn(&inst.step);
             }
             b.step("test-bmo-ko", "Run optional bmo-ko Korean integration tests (-Dbmo_ko=true)").dependOn(&run_bmo_tests.step);
+
+            const bmo_example_exe = b.addExecutable(.{
+                .name = "wimble-example-korean-bmo-ko",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("examples/korean_bmo_ko/main.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "wimble", .module = wimble_mod },
+                        .{ .name = "wimble_bmo_ko", .module = wimble_bmo_mod },
+                    },
+                }),
+            });
+            if (bmo_lib_path) |lp| bmo_example_exe.root_module.addRPath(lp);
+            const run_bmo_example = b.addRunArtifact(bmo_example_exe);
+            b.step("run-example-korean-bmo-ko", "Build and run the optional bmo-ko Korean example (-Dbmo_ko=true)").dependOn(&run_bmo_example.step);
         }
     }
 
@@ -184,24 +201,50 @@ pub fn build(b: *std.Build) void {
     });
     const run_mecab_ko_tests = b.addRunArtifact(mecab_ko_tests);
 
-    // Quickstart example.
-    const quickstart_exe = b.addExecutable(.{
-        .name = "wimble-quickstart",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/quickstart/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
-        }),
-    });
-    const run_quickstart = b.addRunArtifact(quickstart_exe);
+    // Pure-Zig runnable examples.
+    const pure_examples = [_]struct { step: []const u8, bin: []const u8, path: []const u8, desc: []const u8 }{
+        .{
+            .step = "run-example",
+            .bin = "wimble-quickstart",
+            .path = "examples/quickstart/main.zig",
+            .desc = "Build and run the quickstart example",
+        },
+        .{
+            .step = "run-example-vector-hybrid",
+            .bin = "wimble-example-vector-hybrid",
+            .path = "examples/vector_hybrid/main.zig",
+            .desc = "Build and run the dense HNSW + BM25 hybrid example",
+        },
+        .{
+            .step = "run-example-filters-and-aggs",
+            .bin = "wimble-example-filters-and-aggs",
+            .path = "examples/filters_and_aggs/main.zig",
+            .desc = "Build and run the range filter, sort, and aggregation example",
+        },
+    };
 
-    b.step("check-examples", "Compile the embedded quickstart example").dependOn(&quickstart_exe.step);
-    b.step("run-example", "Build and run the embedded quickstart example").dependOn(&run_quickstart.step);
+    const check_examples = b.step("check-examples", "Compile all pure-Zig embedded examples");
+    const run_all_examples = b.step("run-examples", "Build and run all pure-Zig embedded examples");
 
-    const test_step = b.step("test", "Run all Wimble unit, contract, MeCab-ko, and example tests");
+    for (pure_examples) |ex| {
+        const exe = b.addExecutable(.{
+            .name = ex.bin,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(ex.path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
+            }),
+        });
+        const run_ex = b.addRunArtifact(exe);
+        check_examples.dependOn(&exe.step);
+        run_all_examples.dependOn(&run_ex.step);
+        b.step(ex.step, ex.desc).dependOn(&run_ex.step);
+    }
+
+    const test_step = b.step("test", "Run all Wimble unit, contract, built-in analyzer, and example tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_kernel_tests.step);
     test_step.dependOn(&run_mecab_ko_tests.step);
-    if (test_filters.len == 0) test_step.dependOn(&run_quickstart.step);
+    if (test_filters.len == 0) test_step.dependOn(run_all_examples);
 }

@@ -8,6 +8,9 @@ pub const FieldDef = engine.schema.FieldDef;
 pub const FieldType = engine.schema.FieldType;
 pub const Document = engine.schema.Document;
 pub const DocField = engine.schema.DocField;
+pub const TypedDocument = document.Document;
+pub const TypedField = document.Field;
+pub const Value = document.Value;
 pub const Date = document.Date;
 pub const Geometry = engine.geo_shape.Shape;
 
@@ -27,6 +30,8 @@ pub const PreparedSparseQuery = engine.PreparedSparseQuery;
 
 pub const Query = engine.search.Query;
 pub const Hit = engine.search.Hit;
+pub const SortSpec = engine.search.SortSpec;
+pub const HybridOptions = engine.search.HybridOptions;
 pub const query_parser = engine.query_parser;
 pub const collection = engine.collection;
 pub const suggest = engine.suggest;
@@ -36,6 +41,18 @@ pub const highlight = struct {
     pub const Range = engine.highlight.Range;
     pub const Passage = engine.highlight.Passage;
     pub const Result = engine.highlight.Result;
+};
+pub const aggregation = struct {
+    pub const terms = engine.aggregation;
+    pub const stats = engine.numeric_stats;
+    pub const ranges = engine.range_aggregation;
+    pub const histogram = engine.histogram;
+    pub const terms_stats = engine.terms_stats;
+    pub const tree = engine.aggregation_tree;
+    pub const cardinality = engine.cardinality;
+    pub const percentiles = engine.percentiles;
+    pub const top_hits = engine.top_hits;
+    pub const pipeline = engine.pipeline;
 };
 pub const analysis = struct {
     pub const Analyzer = engine.analysis.Analyzer;
