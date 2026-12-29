@@ -141,9 +141,7 @@ fn runKernel(comptime Term: type, comptime ops: anytype, comptime owned: bool, c
         rows: []const Row,
         groups: []const Group,
         docs: []const u32,
-        fn score(context: *anyopaque, slot: usize) anyerror!f32 {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            try execution.charge(0);
+        fn scoreUnchecked(self: *const @This(), slot: usize) f32 {
             var value: f32 = 0;
             if (grouped) {
                 for (self.groups) |group| {
@@ -160,11 +158,18 @@ fn runKernel(comptime Term: type, comptime ops: anytype, comptime owned: bool, c
             }
             return value;
         }
+        fn score(context: *anyopaque, slot: usize) anyerror!f32 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try execution.charge(0);
+            return self.scoreUnchecked(slot);
+        }
         fn batch(context: *anyopaque, mask: transport.Mask, out: []f32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try execution.charge(0);
             var live = mask;
             while (live != 0) {
                 const slot: usize = @ctz(live);
-                out[slot] = try score(context, slot);
+                out[slot] = self.scoreUnchecked(slot);
                 live &= live - 1;
             }
         }

@@ -247,15 +247,25 @@ pub const BoostScorer = struct {
         s.* = .{ .child = child, .factor = factor, .constant = constant };
         const streaming = constant and child.pure_score and child.block_stream and child.streamFn != null;
         const fixed_window = (constant or factor == 0) and child.pure_score and child.windowFn != null;
+        const fixed_val: f32 = if (constant)
+            1
+        else if (factor == 0)
+            0
+        else if (child.fixedScore()) |c| blk: {
+            const v = c * factor;
+            break :blk if (std.math.isFinite(v) and v >= 0) v else std.math.nan(f32);
+        } else std.math.nan(f32);
         return scorer_api.Scorer.initNative(s, if (constant) .constant_score else .generic, .{
             .approx_df = child.approx_df,
             .nextFn = next,
             .advanceFn = advance,
             .docFn = doc,
             .scoreFn = if (!constant and factor == 0) scorer_api.zeroScore else score,
+            .fixed_score = fixed_val,
             .boundFn = bound,
             .retainFn = if (factor == 0 and child.retainFn != null) retain else null,
             .probeFn = if (child.probeFn != null) probe else null,
+            .retainDocsFn = if (child.retainDocsFn != null) retainDocs else null,
             .pure_score = constant or child.pure_score or factor == 0,
             .streamFn = if (streaming) streamConstant else null,
             .block_stream = streaming,
@@ -324,6 +334,10 @@ pub const BoostScorer = struct {
         try execution_mod.charge(1);
         return self.child.probeFn.?(self.child.ctx, target);
     }
+    fn retainDocs(ctx: *anyopaque, docs: []const u32, live: *u128) anyerror!void {
+        const self: *BoostScorer = @ptrCast(@alignCast(ctx));
+        return self.child.retainDocsFn.?(self.child.ctx, docs, live);
+    }
     pub fn next(ctx: *anyopaque) anyerror!bool {
         const s: *BoostScorer = @ptrCast(@alignCast(ctx));
         return s.child.next();
@@ -382,7 +396,12 @@ pub const ExclusionScorer = struct {
             }
         };
         var filter = Filter{ .owner = self, .downstream = consumer };
-        var filtered = transport.Consumer{ .context = &filter, .complete = consumer.complete, .threshold = consumer.threshold, .consume_fn = Filter.consume };
+        var not_df: u64 = 0;
+        for (self.nots) |neg| not_df +|= neg.approx_df;
+        // When exclusion is weak (most matches survive), allow eager block
+        // scoring so downstream block_union avoids halving lead posting blocks.
+        const demand: @FieldType(transport.Consumer, "score_demand") = if (consumer.score_demand == .all and not_df * 2 <= self.main.approx_df) .all else .selected;
+        var filtered = transport.Consumer{ .context = &filter, .complete = consumer.complete, .threshold = consumer.threshold, .consume_fn = Filter.consume, .score_demand = demand };
         try self.main.stream(&filtered);
     }
     main: scorer_api.Scorer,

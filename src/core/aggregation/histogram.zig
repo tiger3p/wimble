@@ -24,7 +24,41 @@ pub const Options = struct {
     cancelled: ?*const std.atomic.Value(bool) = null,
 };
 pub const Key = union(enum) { integer: i128, float: f64 };
-const BucketSpec = struct { kind: Type, interval: Interval };
+
+/// Exact branchless unsigned 64-bit division by a runtime constant divisor `d >= 1`
+/// (Warren, Hacker's Delight 2nd ed. §10-9). Avoids hardware `udiv`/`sdiv` while
+/// remaining 100% exact across all `u64` dividends and divisors without float conversion.
+pub const FastDivU64 = struct {
+    mult: u64,
+    sh1: u6,
+    sh2: u6,
+
+    pub fn init(d: u64) FastDivU64 {
+        std.debug.assert(d >= 1);
+        if (d & (d - 1) == 0) {
+            return .{ .mult = 0, .sh1 = 0, .sh2 = @intCast(@ctz(d)) };
+        }
+        const l: u7 = @intCast(64 - @clz(d - 1));
+        const pow2_l: u128 = @as(u128, 1) << l;
+        const m_prime: u128 = ((@as(u128, 1) << 64) * (pow2_l - d)) / d + 1;
+        return .{ .mult = @intCast(m_prime), .sh1 = 1, .sh2 = @intCast(l - 1) };
+    }
+
+    pub inline fn div(self: FastDivU64, n: u64) u64 {
+        const t: u64 = @truncate((@as(u128, self.mult) * @as(u128, n)) >> 64);
+        return (t + ((n - t) >> self.sh1)) >> self.sh2;
+    }
+
+    pub inline fn divFloorI64(self: FastDivU64, x: i64) i128 {
+        if (x >= 0) return @intCast(self.div(@bitCast(x)));
+        // Two's complement identity: for x < 0, x = -(~x + 1), so
+        // floor(x / w) = -(floor((~x) / w) + 1), avoiding overflow at minInt(i64).
+        const u: u64 = @bitCast(~x);
+        return -@as(i128, self.div(u)) - 1;
+    }
+};
+
+const BucketSpec = struct { kind: Type, interval: Interval, fast_div: ?FastDivU64 = null };
 
 /// Immutable request-owned bucketing, without collector counts or work state.
 /// Calendar zones retain their existing borrow contract: the caller keeps the
@@ -36,13 +70,17 @@ pub const Bucketing = opaque {
     pub fn prepare(a: std.mem.Allocator, kind: Type, interval: Interval) !*const Bucketing {
         try validateInterval(kind, interval);
         const prepared = try a.create(BucketSpec);
-        prepared.* = .{ .kind = kind, .interval = interval };
+        prepared.* = .{
+            .kind = kind,
+            .interval = interval,
+            .fast_div = if (interval == .integer and interval.integer.offset == 0) FastDivU64.init(interval.integer.width) else null,
+        };
         return @ptrCast(prepared);
     }
     pub fn bucketIndex(self: *const Bucketing, encoded: u64) !i128 {
         const prepared = self.spec();
         if (!typed_mod.validNumericEncoding(prepared.kind, encoded)) return error.CorruptFile;
-        return bucketIndexFor(prepared.kind, prepared.interval, encoded);
+        return bucketIndexFor(prepared.kind, prepared.interval, prepared.fast_div, encoded);
     }
     pub fn key(self: *const Bucketing, index: i128) !Key {
         return keyFor(self.spec().interval, index);
@@ -59,11 +97,16 @@ fn validateInterval(kind: Type, interval: Interval) !void {
         .float => |v| if ((kind != .f64 and kind != .f32) or !std.math.isFinite(v.width) or v.width <= 0 or !std.math.isFinite(v.offset)) return error.InvalidQuery,
     }
 }
-fn bucketIndexFor(kind: Type, interval: Interval, encoded: u64) !i128 {
+fn bucketIndexFor(kind: Type, interval: Interval, fast_div: ?FastDivU64, encoded: u64) !i128 {
     return switch (interval) {
         .calendar => |v| v.index(@bitCast(encoded ^ (@as(u64, 1) << 63))),
         .integer => |v| blk: {
             if (v.offset == 0) {
+                if (fast_div) |fd| {
+                    if (kind == .u64 or kind == .boolean) break :blk @as(i128, fd.div(encoded));
+                    const signed: i64 = @bitCast(encoded ^ (@as(u64, 1) << 63));
+                    break :blk fd.divFloorI64(signed);
+                }
                 if (kind == .u64 or kind == .boolean) {
                     break :blk @as(i128, encoded / v.width);
                 }
@@ -121,6 +164,7 @@ pub const Result = struct {
 pub const Plan = struct {
     kind: Type,
     options: Options,
+    fast_div: ?FastDivU64 = null,
 
     pub fn init(kind: Type, options: Options) !Plan {
         if (options.max_buckets == 0 or options.max_work == 0 or options.max_bytes == 0) return error.InvalidQuery;
@@ -132,11 +176,15 @@ pub const Plan = struct {
             if (options.min_doc_count != 0) return error.InvalidQuery;
             if (options.hard_bounds) |hard| if (extended.min < hard.min or extended.max > hard.max) return error.InvalidQuery;
         }
-        return .{ .kind = kind, .options = options };
+        return .{
+            .kind = kind,
+            .options = options,
+            .fast_div = if (options.interval == .integer and options.interval.integer.offset == 0) FastDivU64.init(options.interval.integer.width) else null,
+        };
     }
     /// The numeric input owner establishes canonical encoding before this call.
     pub fn bucketIndex(self: *const Plan, encoded: u64) !i128 {
-        return bucketIndexFor(self.kind, self.options.interval, encoded);
+        return bucketIndexFor(self.kind, self.options.interval, self.fast_div, encoded);
     }
     pub fn key(self: *const Plan, index: i128) !Key {
         return keyFor(self.options.interval, index);
@@ -249,6 +297,153 @@ pub const Collector = struct {
     }
     pub fn bucketIndex(self: *const Collector, encoded: u64) !i128 {
         return self.plan.bucketIndex(encoded);
+    }
+    /// Segment-scoped scratch accumulator for complete scalar integer columns
+    /// whose validated segment summary proves a bounded bucket span (same
+    /// scratch-then-flush lifecycle as `terms.OrdinalAccumulator`).
+    pub const DenseAccumulator = struct {
+        pub const max_span: usize = 4096;
+        pub const inline_cap: usize = 256;
+        base: i128,
+        span: usize,
+        kind: Type,
+        fast_div: FastDivU64,
+        hard_bounds: ?Bounds,
+        inline_buf: [inline_cap]u64 = @splat(0),
+        heap_buf: ?[]u64 = null,
+
+        pub fn init(scratch: std.mem.Allocator, max_scratch_bytes: usize, collector: *const Collector, min_encoded: u64, max_encoded: u64) ?DenseAccumulator {
+            const fd = collector.plan.fast_div orelse return null;
+            if (collector.plan.kind != .i64 and collector.plan.kind != .u64 and collector.plan.kind != .date) return null;
+            if (min_encoded > max_encoded) return null;
+            var lo = min_encoded;
+            var hi = max_encoded;
+            if (collector.plan.options.hard_bounds) |hb| {
+                if (hb.max < lo or hb.min > hi) return null;
+                lo = @max(lo, hb.min);
+                hi = @min(hi, hb.max);
+            }
+            const min_idx = collector.plan.bucketIndex(lo) catch return null;
+            const max_idx = collector.plan.bucketIndex(hi) catch return null;
+            if (max_idx < min_idx) return null;
+            const diff = std.math.sub(i128, max_idx, min_idx) catch return null;
+            if (diff >= max_span) return null;
+            const span: usize = @intCast(diff + 1);
+            if (span > collector.plan.options.max_buckets -| collector.counts.count()) return null;
+            var acc = DenseAccumulator{
+                .base = min_idx,
+                .span = span,
+                .kind = collector.plan.kind,
+                .fast_div = fd,
+                .hard_bounds = collector.plan.options.hard_bounds,
+            };
+            if (span > inline_cap) {
+                const need_bytes = span * @sizeOf(u64);
+                // Guard against speculative allocation exceeding remaining budget
+                // so a declined optimization never contaminates Budget.limited.
+                if (need_bytes > max_scratch_bytes) return null;
+                const slice = scratch.alloc(u64, span) catch return null;
+                @memset(slice, 0);
+                acc.heap_buf = slice;
+            }
+            return acc;
+        }
+
+        pub fn deinit(self: *DenseAccumulator, scratch: std.mem.Allocator) void {
+            if (self.heap_buf) |slice| {
+                scratch.free(slice);
+                self.heap_buf = null;
+            }
+        }
+
+        fn slots(self: *DenseAccumulator) []u64 {
+            return self.heap_buf orelse self.inline_buf[0..self.span];
+        }
+
+        pub fn collectCompleteBlock(self: *DenseAccumulator, collector: *Collector, values: []const u64) !void {
+            if (values.len == 0) return;
+            const work_needed = std.math.mul(usize, values.len, 2) catch return collector.collectCompleteScalarFallback(values);
+            const can_batch = work_needed <= collector.plan.options.max_work -| collector.work and
+                collector.matched <= std.math.maxInt(u64) - values.len;
+            if (!can_batch) return collector.collectCompleteScalarFallback(values);
+            execution_mod.charge(work_needed) catch |err| {
+                if (err == error.QueryTooComplex) return collector.collectCompleteScalarFallback(values);
+                return err;
+            };
+            collector.work += work_needed;
+            collector.matched += values.len;
+            const buf = self.slots();
+            const base = self.base;
+            const fd = self.fast_div;
+            const hb = self.hard_bounds;
+            if (self.kind == .u64) {
+                for (values) |encoded| {
+                    if (hb) |b| if (encoded < b.min or encoded > b.max) continue;
+                    const idx: i128 = @as(i128, fd.div(encoded));
+                    const slot: usize = @intCast(idx - base);
+                    buf[slot] += 1;
+                }
+            } else {
+                const sign = @as(u64, 1) << 63;
+                for (values) |encoded| {
+                    if (hb) |b| if (encoded < b.min or encoded > b.max) continue;
+                    const signed: i64 = @bitCast(encoded ^ sign);
+                    const idx = fd.divFloorI64(signed);
+                    const slot: usize = @intCast(idx - base);
+                    buf[slot] += 1;
+                }
+            }
+        }
+
+        /// Merge segment-local dense counts back into the canonical collector map.
+        pub fn flush(self: *DenseAccumulator, collector: *Collector) !void {
+            const buf = self.slots();
+            for (buf, 0..) |n, slot| {
+                if (n == 0) continue;
+                const index = self.base + @as(i128, @intCast(slot));
+                if (collector.counts.getPtr(index)) |count| {
+                    count.docs = std.math.add(u64, count.docs, n) catch return error.NumericOverflow;
+                    count.values = std.math.add(u64, count.values, n) catch return error.NumericOverflow;
+                    count.last = collector.matched;
+                } else {
+                    if (collector.counts.count() >= collector.plan.options.max_buckets) return error.QueryTooComplex;
+                    try collector.counts.put(collector.allocator, index, .{ .docs = n, .values = n, .last = collector.matched });
+                }
+            }
+        }
+    };
+    /// Collect a batch of complete scalar documents with block-amortized work charging.
+    pub fn collectCompleteBlock(self: *Collector, values: []const u64) !void {
+        if (values.len == 0) return;
+        const work_needed = std.math.mul(usize, values.len, 2) catch return self.collectCompleteScalarFallback(values);
+        const can_batch = work_needed <= self.plan.options.max_work -| self.work and
+            self.matched <= std.math.maxInt(u64) - values.len;
+        if (!can_batch) return self.collectCompleteScalarFallback(values);
+        execution_mod.charge(work_needed) catch |err| {
+            if (err == error.QueryTooComplex) return self.collectCompleteScalarFallback(values);
+            return err;
+        };
+        if (self.plan.kind == .f64 or self.plan.kind == .f32 or self.plan.kind == .boolean) {
+            for (values) |encoded| if (!typed_mod.validNumericEncoding(self.plan.kind, encoded)) return error.CorruptFile;
+        }
+        self.work += work_needed;
+        for (values) |encoded| {
+            self.matched += 1;
+            if (self.plan.options.hard_bounds) |bounds| if (encoded < bounds.min or encoded > bounds.max) continue;
+            const index = try self.bucketIndex(encoded);
+            if (self.counts.getPtr(index)) |count| {
+                try self.increment(count);
+            } else {
+                if (self.counts.count() >= self.plan.options.max_buckets) return error.QueryTooComplex;
+                try self.counts.put(self.allocator, index, .{ .docs = 1, .values = 1, .last = self.matched });
+            }
+        }
+    }
+    fn collectCompleteScalarFallback(self: *Collector, values: []const u64) !void {
+        for (values) |encoded| {
+            try self.document(true);
+            try self.value(encoded);
+        }
     }
     fn increment(self: *Collector, count: *Count) !void {
         count.values = std.math.add(u64, count.values, 1) catch return error.NumericOverflow;
@@ -364,4 +559,20 @@ test "numeric histogram extended empty bounds hard clipping and output limits" {
     var invalid = options;
     invalid.min_doc_count = 1;
     try std.testing.expectError(error.InvalidQuery, Collector.init(a, .u64, invalid));
+}
+
+test "FastDivU64 exactness across powers of two, primes, maxInt, and signed floor" {
+    const divisors = [_]u64{ 1, 2, 3, 5, 7, 10, 16, 100, 10000, 65536, 1_000_000_007, (@as(u64, 1) << 63), (@as(u64, 1) << 63) + 1, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    const u_vals = [_]u64{ 0, 1, 2, 3, 9, 10, 11, 9999, 10000, 10001, 296391, (@as(u64, 1) << 63) - 1, @as(u64, 1) << 63, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    for (divisors) |d| {
+        const fd = FastDivU64.init(d);
+        for (u_vals) |n| {
+            try std.testing.expectEqual(n / d, fd.div(n));
+        }
+        const i_vals = [_]i64{ std.math.minInt(i64), std.math.minInt(i64) + 1, -10001, -10000, -9999, -11, -10, -9, -1, 0, 1, 9, 10, 11, 10000, std.math.maxInt(i64) - 1, std.math.maxInt(i64) };
+        for (i_vals) |x| {
+            const expected: i128 = @divFloor(@as(i128, x), @as(i128, d));
+            try std.testing.expectEqual(expected, fd.divFloorI64(x));
+        }
+    }
 }

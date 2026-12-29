@@ -10,6 +10,7 @@ const stream_mod = @import("stream.zig");
 const norm_table_mod = @import("../score/norm_table.zig");
 const composite_mod = @import("composite.zig");
 const union_plan_mod = @import("union_plan.zig");
+const intersection_mod = @import("intersection.zig");
 
 const std = @import("std");
 
@@ -34,6 +35,8 @@ pub const Scorer = struct {
             .advanceFn = advance,
             .docFn = doc,
             .scoreFn = if (scoring) score else if (mode == .constant) fixed.score else membershipScore,
+            .fixed_score = if (mode == .constant) 1 else if (!scoring) 0 else std.math.nan(f32),
+            .retainDocsFn = if (!scoring) retainDocs else null,
             .boundFn = if (mode == .constant) scorer_api.unitScoreBound else if (scoring and pure) bound else null,
             .pure_score = pure,
             .streamFn = if (!scoring) fixed.stream else if (pure) stream else null,
@@ -115,6 +118,22 @@ pub const Scorer = struct {
                 return .{ .first = first, .end_doc = @intCast(end), .bits = bits, .scores = if (unit) stream_mod.unit_scores[0..64] else no_scores[0..64], .upper = if (unit) 1 else 0 };
             }
         };
+    }
+
+    fn retainDocs(context: *anyopaque, docs: []const u32, live: *stream_mod.Mask) anyerror!void {
+        const self: *Scorer = @ptrCast(@alignCast(context));
+        if (live.* == 0) return;
+        var mask = live.*;
+        _ = try intersection_mod.retainBlockCandidates(&self.it, docs, &mask);
+        if (self.del != null) {
+            var remaining = mask;
+            while (remaining != 0) {
+                const slot: usize = @ctz(remaining);
+                remaining &= remaining - 1;
+                if (self.deleted(docs[slot])) mask &= ~(@as(stream_mod.Mask, 1) << @as(u7, @intCast(slot)));
+            }
+        }
+        live.* = mask;
     }
 
     fn visitMembership(context: *anyopaque, docs: []const u32, mask: stream_mod.Mask) anyerror!stream_mod.Mask {

@@ -200,40 +200,87 @@ pub fn aggregateStats(context: Context, allocator: Allocator, input: Input, fiel
 }
 fn aggregateStatsCollect(context: Context, allocator: Allocator, input: Input, field: u16, options: aggregation_numeric_mod.Options) !aggregation_numeric_mod.Result {
     var collector = aggregation_numeric_mod.Collector{ .kind = context.schema.field(field).type, .extended = options.extended, .max_work = options.max_work };
-    try collectNumericMatches(context, allocator, input, field, &collector);
+    try collectNumericMatches(context, allocator, null, input, field, &collector);
     return collector.finish();
 }
 
-fn collectNumericMatches(context: Context, allocator: Allocator, input: Input, field: u16, collector: anytype) !void {
+fn collectNumericMatches(context: Context, allocator: Allocator, transient_budget: ?*query_memory.Budget, input: Input, field: u16, collector: anytype) !void {
     const owned = try input.resolve(context, allocator, .membership);
     const kind = context.schema.field(field).type;
     const execution_scope = execution_mod.borrowCurrent();
+    const is_histogram = @TypeOf(collector) == *aggregation_histogram_mod.Collector;
     for (context.segments) |*seg| {
         var cursor = try seg.numericCursor(field);
+        const complete_scalar = try cursor.completeScalar();
         if (owned.root == .match_all) {
-            if (try cursor.completeScalar()) |scalar| try collectAllNumericSource(true, scalar, seg, kind, collector, execution_scope != null) else try collectAllNumericSource(false, &cursor, seg, kind, collector, execution_scope != null);
+            if (complete_scalar) |scalar| {
+                var dense_hist: ?aggregation_histogram_mod.Collector.DenseAccumulator = if (comptime is_histogram)
+                    initDenseHistogram(transient_budget, collector, scalar)
+                else
+                    null;
+                defer if (comptime is_histogram) if (dense_hist) |*acc| acc.deinit(transient_budget.?.allocator());
+                try collectAllCompleteScalar(scalar, seg, kind, collector, if (comptime is_histogram) &dense_hist else {}, execution_scope != null);
+                if (comptime is_histogram) if (dense_hist) |*acc| try acc.flush(collector);
+            } else {
+                try collectAllNumericSource(&cursor, seg, kind, collector, execution_scope != null);
+            }
             continue;
         }
         var scorer = (try context.lowering().compileNodeMode(allocator, seg, owned.root, owned.statistics, .membership)) orelse continue;
-        const complete_scalar = try cursor.completeScalar();
+        var dense_hist: ?aggregation_histogram_mod.Collector.DenseAccumulator = if (comptime is_histogram) blk: {
+            if (complete_scalar) |scalar| break :blk initDenseHistogram(transient_budget, collector, scalar);
+            break :blk null;
+        } else null;
+        defer if (comptime is_histogram) if (dense_hist) |*acc| acc.deinit(transient_budget.?.allocator());
         if (scorer.block_stream and scorer.streamFn != null) {
             const C = @TypeOf(collector);
+            const DensePtr = if (is_histogram) ?*aggregation_histogram_mod.Collector.DenseAccumulator else void;
             const BlockSink = struct {
                 cursor: *column_view_mod.NumericCursor,
                 scalar: ?column_view_mod.NumericCursor.CompleteScalar,
                 kind: schema_mod.FieldType,
                 collector: C,
+                dense: DensePtr,
                 fn consume(ctx: *anyopaque, block: stream_mod.Block) anyerror!stream_mod.Outcome {
                     const self: *@This() = @ptrCast(@alignCast(ctx));
-                    var live = block.live;
                     if (self.scalar) |scalar| {
-                        while (live != 0) {
-                            const slot: usize = @ctz(live);
-                            live &= live - 1;
-                            try self.collector.document(true);
-                            try collectNumericValue(self.kind, try scalar.value(block.docs[slot]), self.collector);
+                        var compacted: [stream_mod.capacity]u32 = undefined;
+                        var values_buf: [stream_mod.capacity]u64 = undefined;
+                        const docs = if (block.live == stream_mod.fullMask(block.docs.len))
+                            block.docs
+                        else blk: {
+                            var n: usize = 0;
+                            var lo: u64 = @truncate(block.live);
+                            while (lo != 0) {
+                                const slot: usize = @ctz(lo);
+                                lo &= lo - 1;
+                                compacted[n] = block.docs[slot];
+                                n += 1;
+                            }
+                            var hi: u64 = @truncate(block.live >> 64);
+                            while (hi != 0) {
+                                const slot: usize = 64 + @as(usize, @ctz(hi));
+                                hi &= hi - 1;
+                                compacted[n] = block.docs[slot];
+                                n += 1;
+                            }
+                            break :blk compacted[0..n];
+                        };
+                        if (docs.len == 0) return .{};
+                        const values = values_buf[0..docs.len];
+                        try scalar.readValues(docs, values);
+                        if (comptime is_histogram) {
+                            if (self.dense) |acc| {
+                                try acc.collectCompleteBlock(self.collector, values);
+                                return .{};
+                            }
                         }
+                        if (self.kind == .f64 or self.kind == .f32 or self.kind == .boolean) {
+                            for (values) |v| if (!typed_values_mod.validNumericEncoding(self.kind, v)) return error.CorruptFile;
+                        }
+                        try self.collector.collectCompleteBlock(values);
                     } else {
+                        var live = block.live;
                         while (live != 0) {
                             const slot: usize = @ctz(live);
                             live &= live - 1;
@@ -243,16 +290,36 @@ fn collectNumericMatches(context: Context, allocator: Allocator, input: Input, f
                     return .{};
                 }
             };
-            var sink = BlockSink{ .cursor = &cursor, .scalar = complete_scalar, .kind = kind, .collector = collector };
+            var sink = BlockSink{
+                .cursor = &cursor,
+                .scalar = complete_scalar,
+                .kind = kind,
+                .collector = collector,
+                .dense = if (comptime is_histogram) (if (dense_hist != null) &dense_hist.? else null) else {},
+            };
             var consumer = stream_mod.Consumer{ .context = &sink, .complete = true, .consume_fn = BlockSink.consume, .score_demand = .selected };
             try scorer.stream(&consumer);
+            if (comptime is_histogram) if (dense_hist) |*acc| try acc.flush(collector);
             continue;
         }
         if (complete_scalar) |scalar| {
+            var docs_buf: [stream_mod.capacity]u32 = undefined;
+            var values_buf: [stream_mod.capacity]u64 = undefined;
+            var count: usize = 0;
             while (try scorer.next()) {
-                try collector.document(true);
-                try collectNumericValue(kind, try scalar.value(scorer.doc()), collector);
+                docs_buf[count] = scorer.doc();
+                count += 1;
+                if (count == stream_mod.capacity) {
+                    try scalar.readValues(docs_buf[0..count], values_buf[0..count]);
+                    try collectScalarSlice(kind, values_buf[0..count], collector, if (comptime is_histogram) (if (dense_hist != null) &dense_hist.? else null) else {});
+                    count = 0;
+                }
             }
+            if (count > 0) {
+                try scalar.readValues(docs_buf[0..count], values_buf[0..count]);
+                try collectScalarSlice(kind, values_buf[0..count], collector, if (comptime is_histogram) (if (dense_hist != null) &dense_hist.? else null) else {});
+            }
+            if (comptime is_histogram) if (dense_hist) |*acc| try acc.flush(collector);
         } else {
             while (try scorer.next()) {
                 try collectNumericDocument(&cursor, kind, scorer.doc(), collector);
@@ -261,26 +328,90 @@ fn collectNumericMatches(context: Context, allocator: Allocator, input: Input, f
     }
 }
 
+fn initDenseHistogram(
+    transient_budget: ?*query_memory.Budget,
+    collector: *const aggregation_histogram_mod.Collector,
+    scalar: column_view_mod.NumericCursor.CompleteScalar,
+) ?aggregation_histogram_mod.Collector.DenseAccumulator {
+    const budget = transient_budget orelse return null;
+    const sum = scalar.summary() orelse return null;
+    const used = budget.requested +| (if (budget.external) |ext| ext.* else 0);
+    const remaining = budget.max_bytes -| used;
+    return aggregation_histogram_mod.Collector.DenseAccumulator.init(budget.allocator(), remaining, collector, sum.minimum, sum.maximum);
+}
+
+fn collectScalarSlice(kind: schema_mod.FieldType, values: []const u64, collector: anytype, dense: anytype) !void {
+    if (comptime @TypeOf(collector) == *aggregation_histogram_mod.Collector) {
+        if (dense) |acc| {
+            try acc.collectCompleteBlock(collector, values);
+            return;
+        }
+    }
+    if (kind == .f64 or kind == .f32 or kind == .boolean) {
+        for (values) |v| if (!typed_values_mod.validNumericEncoding(kind, v)) return error.CorruptFile;
+    }
+    try collector.collectCompleteBlock(values);
+}
+
+fn collectAllCompleteScalar(
+    scalar: column_view_mod.NumericCursor.CompleteScalar,
+    seg: *const SegmentReader,
+    kind: schema_mod.FieldType,
+    collector: anytype,
+    dense_opt: anytype,
+    scoped: bool,
+) !void {
+    const is_histogram = @TypeOf(collector) == *aggregation_histogram_mod.Collector;
+    const dense = if (comptime is_histogram) (if (dense_opt.* != null) &dense_opt.*.? else null) else {};
+    const has_del = seg.hasDeletions();
+    var docs_buf: [stream_mod.capacity]u32 = undefined;
+    var values_buf: [stream_mod.capacity]u64 = undefined;
+    var base: u32 = 0;
+    while (base < seg.meta.num_docs) {
+        const end = @min(seg.meta.num_docs, base + @as(u32, stream_mod.capacity));
+        var n: usize = 0;
+        var del_count: usize = 0;
+        if (has_del) {
+            for (base..end) |d| {
+                const doc_id: u32 = @intCast(d);
+                if (seg.isDeleted(doc_id)) {
+                    del_count += 1;
+                } else {
+                    docs_buf[n] = doc_id;
+                    n += 1;
+                }
+            }
+            if (scoped and del_count > 0) try execution_mod.charge(del_count);
+        } else {
+            for (base..end, 0..) |d, slot| docs_buf[slot] = @intCast(d);
+            n = end - base;
+        }
+        if (n > 0) {
+            try scalar.readValues(docs_buf[0..n], values_buf[0..n]);
+            try collectScalarSlice(kind, values_buf[0..n], collector, dense);
+        }
+        base = end;
+    }
+}
+
 fn collectAllNumericSource(
-    comptime scalar: bool,
-    source: if (scalar) column_view_mod.NumericCursor.CompleteScalar else *column_view_mod.NumericCursor,
+    source: *column_view_mod.NumericCursor,
     seg: *const SegmentReader,
     kind: schema_mod.FieldType,
     collector: anytype,
     scoped: bool,
 ) !void {
     if (scoped) {
-        if (seg.hasDeletions()) try collectAllNumeric(scalar, true, true, source, seg, kind, collector) else try collectAllNumeric(scalar, true, false, source, seg, kind, collector);
+        if (seg.hasDeletions()) try collectAllNumeric(true, true, source, seg, kind, collector) else try collectAllNumeric(true, false, source, seg, kind, collector);
     } else {
-        if (seg.hasDeletions()) try collectAllNumeric(scalar, false, true, source, seg, kind, collector) else try collectAllNumeric(scalar, false, false, source, seg, kind, collector);
+        if (seg.hasDeletions()) try collectAllNumeric(false, true, source, seg, kind, collector) else try collectAllNumeric(false, false, source, seg, kind, collector);
     }
 }
 
 fn collectAllNumeric(
-    comptime scalar: bool,
     comptime scoped: bool,
     comptime check_deleted: bool,
-    source: if (scalar) column_view_mod.NumericCursor.CompleteScalar else *column_view_mod.NumericCursor,
+    source: *column_view_mod.NumericCursor,
     seg: *const SegmentReader,
     kind: schema_mod.FieldType,
     collector: anytype,
@@ -291,8 +422,7 @@ fn collectAllNumeric(
             if (scoped) try execution_mod.charge(1);
             continue;
         }
-        if (scalar) try collector.document(true);
-        if (scalar) try collectNumericValue(kind, try source.value(doc_id), collector) else try collectNumericDocument(source, kind, doc_id, collector);
+        try collectNumericDocument(source, kind, doc_id, collector);
     }
 }
 
@@ -329,7 +459,7 @@ pub fn aggregateRanges(context: Context, allocator: Allocator, input: Input, fie
     kept.external = &working.requested;
     defer kept.external = null;
     var collector = aggregation_ranges_mod.Collector.init(working.allocator(), ranges, options) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
-    collectNumericMatches(context, working.allocator(), input, field, &collector) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
+    collectNumericMatches(context, working.allocator(), null, input, field, &collector) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
     const buckets = kept.allocator().dupe(aggregation_ranges_mod.Bucket, collector.buckets) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
     return .{ .allocator = allocator, .storage = storage, .matched_docs = collector.matched, .missing_docs = collector.missing, .outside_docs = collector.outside, .buckets = buckets };
 }
@@ -349,10 +479,13 @@ pub fn aggregateHistogram(context: Context, allocator: Allocator, input: Input, 
     defer work_storage.deinit();
     var kept = query_memory.Budget{ .backing = storage.allocator(), .max_bytes = options.max_bytes };
     var working = query_memory.Budget{ .backing = work_storage.allocator(), .max_bytes = options.max_bytes, .external = &kept.requested };
+    var transient = query_memory.Budget{ .backing = allocator, .max_bytes = options.max_bytes, .refund = true, .external = &working.requested };
+    working.external = &transient.requested;
     kept.external = &working.requested;
     defer kept.external = null;
     var collector = aggregation_histogram_mod.Collector.init(working.allocator(), context.schema.field(field).type, options) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
-    collectNumericMatches(context, working.allocator(), input, field, &collector) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
+    collectNumericMatches(context, working.allocator(), &transient, input, field, &collector) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited or transient.limited)) error.QueryTooComplex else err;
+    working.external = &kept.requested;
     const buckets = collector.finishInto(kept.allocator()) catch |err| return if (err == error.OutOfMemory and (working.limited or kept.limited)) error.QueryTooComplex else err;
     return .{ .allocator = allocator, .storage = storage, .matched_docs = collector.matched, .missing_docs = collector.missing, .buckets = buckets };
 }

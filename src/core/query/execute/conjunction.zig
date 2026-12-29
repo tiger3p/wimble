@@ -26,6 +26,9 @@ pub const Scorer = struct {
     window_score: ?*scorer_api.Scorer = null,
     current_doc: u32 = std.math.maxInt(u32),
     window_cache: ?scorer_api.ScoreWindow = null,
+    filter_const_sum: f64 = 0,
+    filter_const_count: u32 = 0,
+    filter_has_nonzero: bool = false,
 
     pub fn create(arena: Allocator, scorers: []scorer_api.Scorer) !scorer_api.Scorer {
         return createOwned(arena, try arena.dupe(scorer_api.Scorer, scorers));
@@ -65,6 +68,39 @@ pub const Scorer = struct {
         } else {
             std.mem.sort(scorer_api.Scorer, sorted, {}, Order.lt);
         }
+        // Cost-aware lead promotion: an unmaterialized lazy predicate (e.g. a
+        // RangeScorer whose BKD tree has not been materialized into a bitmap)
+        // is far more expensive to lead with than a native block_stream posting
+        // list unless the predicate is ultra-selective (< 25% of the posting DF).
+        if (independent and sorted.len >= 2 and !sorted[0].block_stream and (sorted[0].retainDocsFn != null or sorted[0].probeFn != null) and sorted[0].fixedScore() != null) {
+            var best_stream: ?usize = null;
+            for (sorted[1..], 1..) |child, idx| {
+                if (child.specialization() != .generic and child.specialization() != .provider_term and child.block_stream and child.pure_score) {
+                    best_stream = idx;
+                    break;
+                }
+            }
+            if (best_stream) |k| {
+                const lazy_df: u64 = sorted[0].approx_df;
+                const stream_df: u64 = sorted[k].approx_df;
+                var rest_filterable = lazy_df * 4 >= stream_df;
+                if (rest_filterable) {
+                    for (sorted, 0..) |child, idx| {
+                        if (idx == k) continue;
+                        if ((child.retainDocsFn == null and child.probeFn == null) or child.fixedScore() == null) {
+                            rest_filterable = false;
+                            break;
+                        }
+                    }
+                }
+                if (rest_filterable) {
+                    const promoted = sorted[k];
+                    var j = k;
+                    while (j > 0) : (j -= 1) sorted[j] = sorted[j - 1];
+                    sorted[0] = promoted;
+                }
+            }
+        }
         const cs = try arena.create(Scorer);
         cs.* = .{ .allocator = arena, .lead = sorted[0], .others = sorted[1..] };
         var direct = true;
@@ -81,7 +117,31 @@ pub const Scorer = struct {
         // Compiler-native nonnegative producers only: generic/public scores
         // may include -0, whose original +0 addition changes its bit pattern.
         var filtered = independent and cs.lead.specialization() != .generic and cs.lead.specialization() != .provider_term and cs.lead.block_stream and cs.lead.pure_score;
-        for (cs.others) |child| filtered = filtered and child.probeFn != null and child.scoreFn == scorer_api.zeroScore;
+        var const_sum: f64 = 0;
+        var const_count: u32 = 0;
+        var has_nonzero_const = false;
+        if (filtered) {
+            for (cs.others) |child| {
+                const fixed = child.fixedScore() orelse {
+                    filtered = false;
+                    break;
+                };
+                if ((child.retainDocsFn == null and child.probeFn == null) or !std.math.isFinite(fixed) or fixed < 0) {
+                    filtered = false;
+                    break;
+                }
+                if (fixed != 0) {
+                    has_nonzero_const = true;
+                    const_sum += @as(f64, fixed);
+                    const_count += 1;
+                }
+            }
+        }
+        if (filtered) {
+            cs.filter_const_sum = const_sum;
+            cs.filter_const_count = const_count;
+            cs.filter_has_nonzero = has_nonzero_const;
+        }
         var filtered_window = independent;
         for (sorted, 0..) |child, index| {
             if (child.scoreFn != scorer_api.zeroScore) {
@@ -219,12 +279,17 @@ pub const Scorer = struct {
         const self: *Scorer = @ptrCast(@alignCast(context));
         return block_union_mod.runIndependent(TermScorer, UnionTermFunctions, self.allocator, self.block_terms.?, consumer);
     }
-    /// Compiler-owned +0 predicates may move their own state, but neither the
-    /// lead's borrow nor its score payload. Public aliased handles stay scalar.
+    /// Compiler-owned constant-score predicates (0.0 filters or fixed-score
+    /// ranges) may move their own state, but neither the lead's borrow nor its
+    /// score payload. Public aliased handles stay scalar.
     fn filteredStream(context: *anyopaque, output: *stream_mod.Consumer) anyerror!void {
         const self: *Scorer = @ptrCast(@alignCast(context));
-        var filter = ZeroFilterSink{ .owner = self, .output = output };
-        var input = stream_mod.Consumer{ .context = &filter, .complete = output.complete, .threshold = if (output.complete) -std.math.inf(f32) else output.threshold, .consume_fn = ZeroFilterSink.consume, .score_demand = .selected };
+        var filter = FilterSink{ .owner = self, .output = output };
+        const lead_threshold = if (output.complete)
+            -std.math.inf(f32)
+        else
+            scorer_api.ScoreBound.subtractConstantSum(output.threshold, self.filter_const_sum, self.filter_const_count);
+        var input = stream_mod.Consumer{ .context = &filter, .complete = output.complete, .threshold = lead_threshold, .consume_fn = FilterSink.consume, .score_demand = .selected };
         try self.lead.stream(&input);
     }
 
@@ -365,28 +430,77 @@ pub const Scorer = struct {
         }
     };
 
-    const ZeroFilterSink = struct {
+    const FilterSink = struct {
         owner: *Scorer,
         output: *stream_mod.Consumer,
         fn consume(ctx: *anyopaque, source: stream_mod.Block) anyerror!stream_mod.Outcome {
             const filter: *@This() = @ptrCast(@alignCast(ctx));
             var block = source;
-            for (filter.owner.others) |child| {
-                var pending = block.live;
-                while (pending != 0) {
-                    const slot: usize = @ctz(pending);
-                    try execution_mod.charge(1);
-                    if (!try child.probeFn.?(child.ctx, block.docs[slot]))
-                        block.live &= ~(@as(stream_mod.Mask, 1) << @as(u7, @intCast(slot)));
-                    pending &= pending - 1;
+            for (filter.owner.others) |*child| {
+                try child.retainDocs(source.docs, &block.live);
+                if (block.live == 0) break;
+            }
+            if (block.live != 0) {
+                if (!filter.owner.filter_has_nonzero) {
+                    // Predicates contribute +0: forward the borrowed block with zero copy.
+                    try filter.output.consume(block);
+                } else {
+                    const Added = struct {
+                        source: stream_mod.Block,
+                        others: []const scorer_api.Scorer,
+                        fn score(c: *anyopaque, slot: usize) anyerror!f32 {
+                            const self: *@This() = @ptrCast(@alignCast(c));
+                            var s = try self.source.score(slot);
+                            for (self.others) |child| s += child.fixedScore().?;
+                            return s;
+                        }
+                        fn scoreBatch(c: *anyopaque, mask: stream_mod.Mask, out: []f32) anyerror!void {
+                            const self: *@This() = @ptrCast(@alignCast(c));
+                            if (self.source.values) |vals| {
+                                var live = mask;
+                                while (live != 0) {
+                                    const slot: usize = @ctz(live);
+                                    live &= live - 1;
+                                    var s = vals[slot];
+                                    for (self.others) |child| s += child.fixedScore().?;
+                                    out[slot] = s;
+                                }
+                            } else if (self.source.score_batch_fn) |batch_fn| {
+                                try batch_fn(self.source.score_context, mask, out);
+                                var live = mask;
+                                while (live != 0) {
+                                    const slot: usize = @ctz(live);
+                                    live &= live - 1;
+                                    var s = out[slot];
+                                    for (self.others) |child| s += child.fixedScore().?;
+                                    out[slot] = s;
+                                }
+                            } else {
+                                var live = mask;
+                                while (live != 0) {
+                                    const slot: usize = @ctz(live);
+                                    live &= live - 1;
+                                    var s = try self.source.score(slot);
+                                    for (self.others) |child| s += child.fixedScore().?;
+                                    out[slot] = s;
+                                }
+                            }
+                        }
+                    };
+                    var added = Added{ .source = block, .others = filter.owner.others };
+                    try filter.output.consume(.{
+                        .docs = block.docs,
+                        .live = block.live,
+                        .values = null,
+                        .score_context = &added,
+                        .score_fn = Added.score,
+                        .score_batch_fn = Added.scoreBatch,
+                    });
                 }
             }
-            // No filter score/context is borrowed. The producer alone
-            // owns docs and scores through this synchronous callback.
-            if (block.live != 0) try filter.output.consume(block);
-            // Predicates contribute +0: the lead's strict score bound
-            // remains a safe bound after filtering, including an empty mask.
-            return .{ .threshold = filter.output.threshold };
+            return .{
+                .threshold = scorer_api.ScoreBound.subtractConstantSum(filter.output.threshold, filter.owner.filter_const_sum, filter.owner.filter_const_count),
+            };
         }
     };
 };

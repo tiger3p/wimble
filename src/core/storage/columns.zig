@@ -199,8 +199,7 @@ const PackedBlock = struct {
         return .{ .payload = block[9..], .minimum = getU64(block, 0), .width = width, .mask = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1 };
     }
 
-    /// The caller checks the ordinal against the block's framed value count.
-    /// Widths 57..64 can span a ninth byte; no padding or unchecked read is used.
+    /// Checked value extraction for unverified/raw column readers.
     inline fn value(self: *const PackedBlock, ordinal: usize) Error!u64 {
         if (self.width == 0) return self.minimum;
         const bit = ordinal * @as(usize, self.width);
@@ -219,6 +218,27 @@ const PackedBlock = struct {
             raw |= @as(u64, tail[8]) << @as(u6, @intCast(64 - @as(u7, shift)));
         }
         return std.math.add(u64, self.minimum, raw & self.mask) catch return error.CorruptFile;
+    }
+
+    /// Extraction for blocks already validated at MappedOwner.open (every block's
+    /// width, payload extent, and overflow freedom were proven at open time).
+    inline fn valueValidated(self: *const PackedBlock, ordinal: usize) u64 {
+        if (self.width == 0) return self.minimum;
+        const bit = ordinal * @as(usize, self.width);
+        const first = bit / 8;
+        const shift: u6 = @intCast(bit % 8);
+        const tail = self.payload[first..];
+        var raw: u64 = if (tail.len >= 8)
+            std.mem.readInt(u64, tail[0..8], .little)
+        else switch (tail.len) {
+            inline 1...7 => |n| std.mem.readInt(@Int(.unsigned, n * 8), tail[0..n], .little),
+            else => unreachable,
+        };
+        raw >>= shift;
+        if (@as(u8, self.width) + @as(u8, shift) > 64) {
+            raw |= @as(u64, tail[8]) << @as(u6, @intCast(64 - @as(u7, shift)));
+        }
+        return self.minimum +% (raw & self.mask);
     }
 };
 
@@ -657,9 +677,105 @@ pub const MappedCursor = struct {
 
     pub inline fn get(self: *MappedCursor, doc: u32) Error!u64 {
         if (self.failed or doc >= self.num_values) return error.CorruptFile;
-        errdefer self.failed = true;
         if (self.count == 0 or doc < self.block_start or doc - self.block_start >= self.count) self.refill(doc);
-        return self.cache.value(doc - self.block_start);
+        return self.cache.valueValidated(doc - self.block_start);
+    }
+
+    /// Batch value read for a slice of document IDs (typically sorted ascending
+    /// from a posting block). Groups consecutive rows inside each 128-doc physical
+    /// column block so refill and width dispatch are amortized across the block.
+    pub fn readValues(self: *MappedCursor, docs: []const u32, out: []u64) Error!void {
+        std.debug.assert(docs.len == out.len);
+        if (docs.len == 0) return;
+        if (self.failed) return error.CorruptFile;
+        var i: usize = 0;
+        while (i < docs.len) {
+            const first_doc = docs[i];
+            if (first_doc >= self.num_values) return error.CorruptFile;
+            if (self.count == 0 or first_doc < self.block_start or first_doc - self.block_start >= self.count) self.refill(first_doc);
+            const block_start = self.block_start;
+            const block_count = self.count;
+            const encoded = self.cache;
+            var end = i + 1;
+            while (end < docs.len) : (end += 1) {
+                const d = docs[end];
+                if (d < block_start or d - block_start >= block_count) break;
+            }
+            if (encoded.width == 0) {
+                @memset(out[i..end], encoded.minimum);
+            } else if (encoded.width <= 57) {
+                const width: usize = encoded.width;
+                const mask = encoded.mask;
+                const minimum = encoded.minimum;
+                const payload = encoded.payload;
+                const safe_bytes = payload.len -| 8;
+                for (docs[i..end], out[i..end]) |d, *dst| {
+                    const bit = @as(usize, d - block_start) * width;
+                    const byte_off = bit >> 3;
+                    if (byte_off <= safe_bytes and payload.len >= 8) {
+                        const raw = std.mem.readInt(u64, payload[byte_off..][0..8], .little) >> @as(u6, @intCast(bit & 7));
+                        dst.* = minimum +% (raw & mask);
+                    } else {
+                        dst.* = encoded.valueValidated(d - block_start);
+                    }
+                }
+            } else {
+                for (docs[i..end], out[i..end]) |d, *dst| {
+                    dst.* = encoded.valueValidated(d - block_start);
+                }
+            }
+            i = end;
+        }
+    }
+
+    /// Filter a sorted slice of document IDs (with active bitmask `live`) against
+    /// `[low, high]` using the 128-doc physical column block cache and block-level
+    /// `[minimum, minimum +| mask]` short-circuiting.
+    pub fn refineDocs(
+        self: *MappedCursor,
+        docs: []const u32,
+        live: u128,
+        low: u64,
+        high: u64,
+        comptime check_boolean: bool,
+        consumer: anytype,
+    ) anyerror!u128 {
+        if (live == 0) return 0;
+        if (self.failed) return error.CorruptFile;
+        var remaining = live;
+        var matched: u128 = 0;
+        while (remaining != 0) {
+            const first_slot: usize = @ctz(remaining);
+            const first_doc = docs[first_slot];
+            if (first_doc >= self.num_values) return error.CorruptFile;
+            if (self.count == 0 or first_doc < self.block_start or first_doc - self.block_start >= self.count) self.refill(first_doc);
+            const block_start = self.block_start;
+            const block_end = @as(u64, block_start) + self.count;
+            const encoded = self.cache;
+            const block_min = encoded.minimum;
+            const block_max = encoded.minimum +| encoded.mask;
+            const all_out = !check_boolean and (block_min > high or block_max < low);
+            const all_in = !check_boolean and (block_min >= low and block_max <= high);
+            while (remaining != 0) {
+                const slot: usize = @ctz(remaining);
+                const doc = docs[slot];
+                if (doc >= block_end) break;
+                remaining &= remaining - 1;
+                if (!try consumer.eligibleInBlock(doc)) continue;
+                if (all_out) continue;
+                if (all_in) {
+                    matched |= @as(u128, 1) << @as(u7, @intCast(slot));
+                    continue;
+                }
+                const val = encoded.valueValidated(doc - block_start);
+                if (check_boolean) {
+                    try consumer.checkBoolean();
+                    if (val > 1) return error.CorruptFile;
+                }
+                if (val >= low and val <= high) matched |= @as(u128, 1) << @as(u7, @intCast(slot));
+            }
+        }
+        return matched;
     }
 
     /// Consume a logical mask through the existing physical block cache.

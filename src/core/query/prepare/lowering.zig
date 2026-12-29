@@ -1066,8 +1066,10 @@ pub const RangeScorer = struct {
             .advanceFn = if (self.field != null and self.numeric_kind != null and self.numeric != null) Movement(true).advance else Movement(false).advance,
             .docFn = doc,
             .scoreFn = if (scored) score else scorer_mod.zeroScore,
+            .fixed_score = if (scored) 1 else 0,
             .retainFn = if (self.numeric_kind != null and self.numeric != null) candidateMask else null,
             .probeFn = if (scalar_candidates) probe else null,
+            .retainDocsFn = if (scalar_candidates and self.numeric_kind != null and self.numeric != null) retainDocs else null,
             .boundFn = if (scored) constantScoreBound else Callbacks.bound,
             .pure_score = true,
             .windowFn = Callbacks.window,
@@ -1306,6 +1308,56 @@ pub const RangeScorer = struct {
         const self: *RangeScorer = @ptrCast(@alignCast(ctx));
         if (self.exhausted) return 0;
         return self.refineNumericMask(first, source, false);
+    }
+
+    fn retainDocs(ctx: *anyopaque, docs: []const u32, live: *u128) anyerror!void {
+        const self: *RangeScorer = @ptrCast(@alignCast(ctx));
+        if (self.exhausted or live.* == 0) {
+            live.* = 0;
+            return;
+        }
+        const scope = execution_mod.borrowCurrent();
+        // Only borrow LocalWork on the callback-free native scalar path; fallback
+        // overlay/list rows call execution_mod.charge directly inside containsRange.
+        var local_work = if (self.numeric.?.isNativeScalar()) execution_mod.borrowLocalWork(scope) else null;
+        defer if (local_work) |*w| w.finish();
+        const has_del = self.seg.hasDeletions();
+        const Gate = struct {
+            scorer: *RangeScorer,
+            scope: ?*execution_mod.Scope,
+            work: ?*execution_mod.LocalWork,
+            has_del: bool,
+
+            inline fn chargeOne(gate: *@This()) !void {
+                if (gate.work) |w| {
+                    try w.charge(1);
+                } else if (gate.scope) |sc| {
+                    try execution_mod.chargeScope(sc, 1);
+                }
+            }
+
+            pub inline fn eligible(gate: *@This(), d: u32) !bool {
+                try gate.chargeOne();
+                return d < gate.scorer.limit() and (!gate.has_del or !gate.scorer.seg.isDeleted(d));
+            }
+
+            pub inline fn eligibleInBlock(gate: *@This(), d: u32) !bool {
+                try gate.chargeOne();
+                return !gate.has_del or !gate.scorer.seg.isDeleted(d);
+            }
+
+            pub inline fn checkBoolean(gate: *@This()) !void {
+                try gate.chargeOne();
+            }
+        };
+        var gate = Gate{
+            .scorer = self,
+            .scope = scope,
+            .work = if (local_work != null) &local_work.? else null,
+            .has_del = has_del,
+        };
+        const matched = try self.numeric.?.refineRangeDocs(docs, live.*, self.min, self.max, self.numeric_kind.?, &gate);
+        live.* = matched;
     }
 
     fn probe(ctx: *anyopaque, target: u32) anyerror!bool {

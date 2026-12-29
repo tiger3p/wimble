@@ -158,6 +158,12 @@ pub const Collector = struct {
         try self.charge();
         try self.plan.visit(encoded, self);
     }
+    pub fn collectCompleteBlock(self: *Collector, values: []const u64) !void {
+        for (values) |encoded| {
+            try self.document(true);
+            try self.value(encoded);
+        }
+    }
     pub fn chargeRange(self: *Collector) !void {
         try self.charge();
     }

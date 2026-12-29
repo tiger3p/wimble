@@ -128,6 +128,12 @@ pub const Scorer = struct {
     /// Success positions doc()/score()/bound() at target; rejection must not
     /// search for a later matching document. Used only behind an AND lead.
     probeFn: ?*const fn (*anyopaque, u32) anyerror!bool = null,
+    /// Optional block filter over a sorted slice of document IDs. Retains only
+    /// matching bits in `live.*` without partially mutating on error.
+    retainDocsFn: ?*const fn (*anyopaque, []const u32, *u128) anyerror!void = null,
+    /// Non-NaN finite nonnegative score when every matching document has the
+    /// same constant score (e.g. 0.0 for filters, 1.0 for unit constant_score).
+    fixed_score: f32 = std.math.nan(f32),
     /// Pure scores may be prepared in a bounded window before visit accounting.
     /// User providers default to false and stay on demand-driven scalar paths.
     pure_score: bool = false,
@@ -153,6 +159,8 @@ pub const Scorer = struct {
         range_stream: bool = false,
         retainFn: @FieldType(Scorer, "retainFn") = null,
         probeFn: @FieldType(Scorer, "probeFn") = null,
+        retainDocsFn: @FieldType(Scorer, "retainDocsFn") = null,
+        fixed_score: f32 = std.math.nan(f32),
         pure_score: bool = false,
         windowFn: @FieldType(Scorer, "windowFn") = null,
     };
@@ -217,7 +225,41 @@ pub const Scorer = struct {
         };
         return self.doc() == target;
     }
+    pub inline fn fixedScore(self: Scorer) ?f32 {
+        if (!std.math.isNan(self.fixed_score)) return self.fixed_score;
+        if (self.scoreFn == zeroScore) return 0;
+        return null;
+    }
+
+    pub fn retainDocs(self: *Scorer, docs: []const u32, live: *u128) anyerror!void {
+        if (live.* == 0) return;
+        if (self.retainDocsFn) |retain_docs| {
+            self.membership_cache.clear();
+            self.positioned = true;
+            return retain_docs(self.ctx, docs, live);
+        }
+        var pending = live.*;
+        var kept = pending;
+        while (pending != 0) {
+            const slot: usize = @ctz(pending);
+            pending &= pending - 1;
+            try context_mod.charge(1);
+            if (!try self.probeFn.?(self.ctx, docs[slot]))
+                kept &= ~(@as(u128, 1) << @as(u7, @intCast(slot)));
+        }
+        live.* = kept;
+    }
+
     pub fn removeMatches(self: *Scorer, docs: []const u32, live: *u128) anyerror!void {
+        if (live.* == 0) return;
+        if (self.retainDocsFn) |retain_docs| {
+            self.membership_cache.clear();
+            self.positioned = true;
+            var matched = live.*;
+            try retain_docs(self.ctx, docs, &matched);
+            live.* &= ~matched;
+            return;
+        }
         var pending = live.*;
         while (pending != 0) {
             const slot: usize = @ctz(pending);
@@ -337,17 +379,50 @@ pub const ScoreBound = struct {
         if (error_factor >= 1) return std.math.inf(f32);
         return roundUp(@floatCast(sum / (1 - error_factor)));
     }
+    /// Conservative downward subtraction for passing a downstream competitive
+    /// threshold to a lead scorer when `constant_count` sequential f32 constant
+    /// follower scores (exact f64 sum = `constant_sum`) will be added.
+    /// Guarantees: for all s < subtractConstantSum(T, sum, m),
+    /// (((s + c_1) + c_2) + ... + c_m) < T even under worst-case round-up and
+    /// catastrophic cancellation near T == sum.
+    pub fn subtractConstantSum(threshold: f32, constant_sum: f64, constant_count: u32) f32 {
+        if (!std.math.isFinite(threshold) or constant_count == 0) return threshold;
+        if (!std.math.isFinite(constant_sum)) return -std.math.inf(f32);
+        const t: f64 = threshold;
+        const margin = (@as(f64, @floatFromInt(constant_count)) + 2.0) * 0x1p-24;
+        if (margin >= 1.0) return -std.math.inf(f32);
+        const lowered = (if (t >= 0) t * (1.0 - margin) else t * (1.0 + margin)) - constant_sum;
+        if (!std.math.isFinite(lowered)) return -std.math.inf(f32);
+        const approx: f32 = @floatCast(lowered);
+        if (!std.math.isFinite(approx)) return -std.math.inf(f32);
+        return if (@as(f64, approx) > lowered) std.math.nextAfter(f32, approx, -std.math.inf(f32)) else approx;
+    }
     fn roundUp(value: f32) f32 {
         if (!std.math.isFinite(value) or value == 0) return value;
         return @bitCast(@as(u32, @bitCast(value)) + 1);
     }
 };
 
+test "ScoreBound.subtractConstantSum never prunes competitive multi-follower f32 round-up sums" {
+    // Regression: 6 small constant followers summing sequentially in f32 near T = 1.0.
+    const t: f32 = 1.0;
+    const c: f32 = 0x1.06p-25;
+    const m: u32 = 6;
+    const exact_sum: f64 = @as(f64, c) * @as(f64, @floatFromInt(m));
+    const lead_t = ScoreBound.subtractConstantSum(t, exact_sum, m);
+    const s: f32 = @bitCast(@as(u32, 0x3f7ffffa)); // 1.0 - 6*2^-24
+    var acc = s;
+    for (0..m) |_| acc += c;
+    try std.testing.expect(acc >= t);
+    // Soundness: because `acc >= t`, `s` must NOT be strictly below `lead_t`.
+    try std.testing.expect(s >= lead_t);
+}
+
 test "borrowed stream handle preserves 64-bit footprint" {
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
-    // The adopted range_stream capability exceeds the old handle's padding.
+    // Includes retainDocsFn (+8B) and fixed_score (+4B, padded to 8B).
     // Keep its current footprint explicit to catch later state growth.
-    try std.testing.expectEqual(@as(usize, 136), @sizeOf(Scorer));
+    try std.testing.expectEqual(@as(usize, 152), @sizeOf(Scorer));
 }
 
 test "native registration separates type identity semantic mode and generic callbacks" {

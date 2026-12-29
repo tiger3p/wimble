@@ -60,9 +60,12 @@ pub const ScopedMatcher = struct {
     pub fn accept(self: *@This()) bool {
         return self.depth >= self.path_prefix.len and self.matcher.accept();
     }
-    pub inline fn exactNextByte(self: *const @This()) ?u8 {
-        if (self.depth < self.path_prefix.len) return self.path_prefix[self.depth];
-        return self.matcher.exactNextByte();
+    pub inline fn nextLiveByte(self: *const @This(), min_byte: u8) ?u8 {
+        if (self.depth < self.path_prefix.len) {
+            const want = self.path_prefix[self.depth];
+            return if (want >= min_byte) want else null;
+        }
+        return self.matcher.nextLiveByte(min_byte);
     }
 };
 pub fn decode(a: A, value: []const u8) !struct { path: []const []const u8, text: []const u8 } {

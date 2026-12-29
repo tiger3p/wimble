@@ -501,30 +501,62 @@ pub const FstReader = struct {
                     continue;
                 }
                 const FilterT = @typeInfo(@TypeOf(filter)).pointer.child;
-                if (comptime @hasDecl(FilterT, "exactNextByte")) {
-                    if (parent.nv.output_width != 0 and parent.arc_i == 0 and parent.nv.num_arcs > 2) {
-                        if (filter.exactNextByte()) |want_byte| {
-                            // Separated multi-arc nodes store sorted labels contiguously at `arcs_off`.
-                            // Jump straight to the unique matching arc via binary search (`ZS-437`).
-                            const labels = self.reader.fst[parent.nv.arcs_off .. parent.nv.arcs_off + parent.nv.num_arcs];
-                            var lo: usize = 0;
+                if (comptime @hasDecl(FilterT, "nextLiveByte")) {
+                    if (parent.nv.output_width != 0) {
+                        const labels = self.reader.fst[parent.nv.arcs_off .. parent.nv.arcs_off + parent.nv.num_arcs];
+                        var idx: usize = parent.arc_i;
+                        var matched_idx: ?usize = null;
+                        while (idx < labels.len) {
+                            const cur_label = labels[idx];
+                            if (idx > 0 and cur_label <= labels[idx - 1]) return error.CorruptFile;
+                            const want = filter.nextLiveByte(cur_label) orelse {
+                                idx = labels.len;
+                                break;
+                            };
+                            if (want == cur_label) {
+                                matched_idx = idx;
+                                break;
+                            }
+                            // Binary-search forward in the sorted label table for `want`.
+                            var lo: usize = idx + 1;
                             var hi: usize = labels.len;
                             while (lo < hi) {
                                 const mid = lo + (hi - lo) / 2;
-                                if (labels[mid] < want_byte) lo = mid + 1 else hi = mid;
+                                if (labels[mid] < want) lo = mid + 1 else hi = mid;
                             }
-                            self.stack.items[ti].arc_i = parent.nv.num_arcs;
-                            if (lo < labels.len and labels[lo] == want_byte) {
-                                const arc = self.reader.packedArc(parent.nv, @intCast(lo));
-                                if (arc.target >= parent.node_off) return error.CorruptFile;
-                                if (try filter.push(arc.label)) {
-                                    try self.term_buf.append(self.gpa, arc.label);
-                                    const child_nv = try self.reader.node(arc.target);
-                                    try self.stack.append(self.gpa, .{ .node_off = arc.target, .nv = child_nv, .arc_i = 0, .sum = std.math.add(u64, parent.sum, arc.output) catch return error.CorruptFile });
-                                }
-                            }
-                            continue;
+                            idx = lo;
                         }
+                        if (matched_idx) |mi| {
+                            self.stack.items[ti].arc_i = @intCast(mi + 1);
+                            const arc = self.reader.packedArc(parent.nv, @intCast(mi));
+                            if (arc.target >= parent.node_off) return error.CorruptFile;
+                            if (!try filter.push(arc.label)) continue;
+                            try self.term_buf.append(self.gpa, arc.label);
+                            const child_nv = try self.reader.node(arc.target);
+                            try self.stack.append(self.gpa, .{ .node_off = arc.target, .nv = child_nv, .arc_i = 0, .sum = std.math.add(u64, parent.sum, arc.output) catch return error.CorruptFile });
+                        } else {
+                            self.stack.items[ti].arc_i = parent.nv.num_arcs;
+                        }
+                        continue;
+                    } else {
+                        // Compact varint node (1..3 arcs): peek the first byte before decoding
+                        // varints so dead subtrees (e.g. non-ASCII second chars) exit immediately.
+                        if (parent.nv.arcs_off >= self.reader.fst.len - 8) return error.CorruptFile;
+                        const peek_label = self.reader.fst[parent.nv.arcs_off];
+                        const want = filter.nextLiveByte(peek_label) orelse {
+                            self.stack.items[ti].arc_i = parent.nv.num_arcs;
+                            continue;
+                        };
+                        const a = try self.reader.arcAt(parent.nv.arcs_off);
+                        self.stack.items[ti].nv.arcs_off = a.next;
+                        self.stack.items[ti].arc_i += 1;
+                        if (a.target >= parent.node_off) return error.CorruptFile;
+                        if (want > a.label) continue;
+                        if (!try filter.push(a.label)) continue;
+                        try self.term_buf.append(self.gpa, a.label);
+                        const child_nv = try self.reader.node(a.target);
+                        try self.stack.append(self.gpa, .{ .node_off = a.target, .nv = child_nv, .arc_i = 0, .sum = std.math.add(u64, parent.sum, a.output) catch return error.CorruptFile });
+                        continue;
                     }
                 }
                 const a: ArcView = if (parent.nv.output_width != 0) separated: {

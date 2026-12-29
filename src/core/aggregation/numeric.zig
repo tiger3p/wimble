@@ -91,6 +91,98 @@ pub const Collector = struct {
             self.m2 += delta * (x - self.mean);
         }
     }
+    /// Collect a batch of complete scalar documents (1 value per doc) with
+    /// block-amortized work charging and hoisted field-type dispatch.
+    /// Falls back to per-element accounting whenever a work/overflow boundary
+    /// could trigger mid-block so exact budget failure semantics are preserved.
+    pub fn collectCompleteBlock(self: *Collector, values: []const u64) !void {
+        if (values.len == 0) return;
+        const work_needed = std.math.mul(usize, values.len, 2) catch return self.collectCompleteScalarFallback(values);
+        const can_batch = work_needed <= self.max_work -| self.work and
+            self.matched <= std.math.maxInt(u64) - values.len and
+            self.count <= std.math.maxInt(u64) - values.len;
+        if (!can_batch) return self.collectCompleteScalarFallback(values);
+        execution_mod.charge(work_needed) catch |err| {
+            if (err == error.QueryTooComplex) return self.collectCompleteScalarFallback(values);
+            return err;
+        };
+        if (self.extended or self.kind == .f64 or self.kind == .f32 or self.kind == .boolean) {
+            // Validate float/boolean payloads before committing batch counts,
+            // preserving exact error semantics without repeating TLS charge().
+            if (self.kind == .boolean) {
+                for (values) |encoded| if (encoded > 1) return error.CorruptFile;
+            } else if (self.kind == .f64 or self.kind == .f32) {
+                for (values) |encoded| if (!float_mod.valid(encoded, self.kind == .f32)) return error.CorruptFile;
+            }
+            self.work += work_needed;
+            for (values) |encoded| {
+                self.matched += 1;
+                self.count += 1;
+                self.min = if (self.min) |v| @min(v, encoded) else encoded;
+                self.max = if (self.max) |v| @max(v, encoded) else encoded;
+                switch (self.kind) {
+                    .u64, .boolean => self.unsigned_sum = std.math.add(u128, self.unsigned_sum, encoded) catch return error.NumericOverflow,
+                    .i64, .date => self.signed_sum = std.math.add(i128, self.signed_sum, @as(i64, @bitCast(encoded ^ (@as(u64, 1) << 63)))) catch return error.NumericOverflow,
+                    .f64, .f32 => {
+                        const sign = @as(u64, 1) << 63;
+                        const number: f64 = @bitCast(if (encoded & sign != 0) encoded ^ sign else ~encoded);
+                        const x: f128 = number;
+                        const next = self.float_sum + x;
+                        self.correction += if (@abs(self.float_sum) >= @abs(x)) (self.float_sum - next) + x else (x - next) + self.float_sum;
+                        self.float_sum = next;
+                    },
+                    else => return error.NotNumericField,
+                }
+                if (self.extended) {
+                    const x: f128 = switch (self.kind) {
+                        .u64, .boolean => @floatFromInt(encoded),
+                        .i64, .date => @floatFromInt(@as(i64, @bitCast(encoded ^ (@as(u64, 1) << 63)))),
+                        .f64, .f32 => @as(f64, @bitCast(if (encoded & (@as(u64, 1) << 63) != 0) encoded ^ (@as(u64, 1) << 63) else ~encoded)),
+                        else => unreachable,
+                    };
+                    const delta = x - self.mean;
+                    self.mean += delta / @as(f128, @floatFromInt(self.count));
+                    self.m2 += delta * (x - self.mean);
+                }
+            }
+            return;
+        }
+        var lo = self.min orelse values[0];
+        var hi = self.max orelse values[0];
+        switch (self.kind) {
+            .i64, .date => {
+                var block_sum: i128 = 0;
+                const sign = @as(u64, 1) << 63;
+                for (values) |encoded| {
+                    if (encoded < lo) lo = encoded;
+                    if (encoded > hi) hi = encoded;
+                    block_sum += @as(i64, @bitCast(encoded ^ sign));
+                }
+                self.signed_sum = std.math.add(i128, self.signed_sum, block_sum) catch return error.NumericOverflow;
+            },
+            .u64 => {
+                var block_sum: u128 = 0;
+                for (values) |encoded| {
+                    if (encoded < lo) lo = encoded;
+                    if (encoded > hi) hi = encoded;
+                    block_sum += encoded;
+                }
+                self.unsigned_sum = std.math.add(u128, self.unsigned_sum, block_sum) catch return error.NumericOverflow;
+            },
+            else => return error.NotNumericField,
+        }
+        self.work += work_needed;
+        self.matched += values.len;
+        self.count += values.len;
+        self.min = lo;
+        self.max = hi;
+    }
+    fn collectCompleteScalarFallback(self: *Collector, values: []const u64) !void {
+        for (values) |encoded| {
+            try self.document(true);
+            try self.value(encoded);
+        }
+    }
     /// Merge disjoint document contributions; caller owns partition/deduplication semantics.
     pub fn merge(self: *Collector, other: *const Collector) !void {
         if (self.kind != other.kind) return error.NotNumericField;

@@ -477,6 +477,17 @@ fn NumericCursorFor(comptime ScalarCursor: type) type {
             pub inline fn value(self: CompleteScalar, doc: u32) !u64 {
                 return self.cursor.get(doc);
             }
+
+            pub inline fn readValues(self: CompleteScalar, docs: []const u32, out: []u64) !void {
+                if (comptime ScalarCursor == column_codec.MappedCursor) {
+                    return self.cursor.readValues(docs, out);
+                }
+                for (docs, out) |doc, *dst| dst.* = try self.cursor.get(doc);
+            }
+
+            pub inline fn summary(self: CompleteScalar) ?*const column_codec.ColumnReader.Summary {
+                return self.cursor.summary;
+            }
         };
 
         /// Only the immutable original scalar owner binds presence to exact bounds.
@@ -754,6 +765,59 @@ fn NumericCursorFor(comptime ScalarCursor: type) type {
                 const doc = std.math.add(u32, first, shift) catch return error.CorruptFile;
                 if (!try gate.eligible(doc)) continue;
                 if (try self.containsRange(doc, low, high, kind_)) matched |= @as(u64, 1) << shift;
+            }
+            return matched;
+        }
+
+        /// True iff `refineRangeDocs` runs entirely inside the callback-free
+        /// native scalar `MappedCursor` path (no nested `execution.charge` calls).
+        pub fn isNativeScalar(self: *const Self) bool {
+            if (comptime ScalarCursor != column_codec.MappedCursor) return false;
+            if (self.memory != null or self.overlay != null or self.list != null) return false;
+            const sc = self.scalar orelse return false;
+            return self.docs == sc.num_values;
+        }
+
+        /// Filter a sorted block of candidate document IDs against `[low, high]`.
+        /// Native immutable scalar columns group candidates by 128-doc physical
+        /// column block and short-circuit uniform blocks without unpacking.
+        pub fn refineRangeDocs(self: *Self, docs: []const u32, live: u128, low: u64, high: u64, kind_: schema_mod.FieldType, gate: anytype) anyerror!u128 {
+            if (live == 0) return 0;
+            if (comptime ScalarCursor == column_codec.MappedCursor) {
+                if (self.memory == null and self.overlay == null and self.list == null) {
+                    if (self.scalar) |*scalar| if (self.docs == scalar.num_values) {
+                        const all_present = if (scalar.summary) |sum| sum.present_count == self.docs else false;
+                        const Consumer = struct {
+                            cursor: *Self,
+                            gate: @TypeOf(gate),
+                            all_present: bool,
+
+                            pub inline fn eligibleInBlock(consumer: *@This(), doc: u32) !bool {
+                                if (!try consumer.gate.eligibleInBlock(doc)) return false;
+                                if (consumer.all_present) return true;
+                                return presence_mod.contains(consumer.cursor.presence, doc);
+                            }
+
+                            pub inline fn checkBoolean(consumer: *@This()) !void {
+                                try consumer.gate.checkBoolean();
+                            }
+                        };
+                        var consumer = Consumer{ .cursor = self, .gate = gate, .all_present = all_present };
+                        if (kind_ == .boolean) {
+                            return scalar.refineDocs(docs, live, low, high, true, &consumer);
+                        }
+                        return scalar.refineDocs(docs, live, low, high, false, &consumer);
+                    };
+                }
+            }
+            var remaining = live;
+            var matched: u128 = 0;
+            while (remaining != 0) {
+                const slot: usize = @ctz(remaining);
+                remaining &= remaining - 1;
+                const doc = docs[slot];
+                if (!try gate.eligible(doc)) continue;
+                if (try self.containsRange(doc, low, high, kind_)) matched |= @as(u128, 1) << @as(u7, @intCast(slot));
             }
             return matched;
         }
