@@ -14,20 +14,20 @@
 
 Wimble is an embedded full-text, columnar, and vector search library written in pure Zig with zero C dependencies.
 
-It is a **single-shard search library**, not a standalone network server (similar in scope to Lucene or Tantivy). You embed it directly in a Zig application, or compose multiple Wimble shards inside a distributed search server such as Burnish.
+It is a **single-shard library**, not a standalone network server. You can link it directly into a Zig program, or use it as the storage and query core inside a distributed server like [Burnish](https://github.com/tiger3p/burnish).
 
 ---
 
-## Why I built Wimble
+## Why Wimble exists
 
-While building Burnish, I wanted a single-shard search core where I could reason about everything down to bytes, allocations, and cancellation:
+Wimble grew out of building Burnish. I wanted a single-shard search core where memory, I/O, and cancellation stayed visible and predictable:
 
-- No JVM heap tuning or GC pauses, and no C/C++ toolchain glue just to embed search in a Zig binary.
-- Explicit ownership of every allocation (`std.mem.Allocator`), every I/O handle (`std.Io`), and every immutable snapshot lifetime.
-- Native support for things that are awkward to bolt on from the outside: injecting global corpus statistics for distributed BM25, sharing one live-document domain across lexical + vector + external membership filters, and updating columnar fields via COW overlays (`ValueImage` / `PreparedRow`) without re-tokenizing text or rebuilding HNSW graphs.
-- A composable multilingual text analysis pipeline where language-specific analyzers can be plugged in cleanly rather than hacked around whitespace tokenization.
+- A pure-Zig library that drops into a Zig binary without a separate runtime or C/C++ build glue.
+- Explicit ownership of every allocation (`std.mem.Allocator`), I/O handle (`std.Io`), and immutable snapshot.
+- Core hooks that are hard to bolt on from outside: injecting global corpus statistics for distributed BM25, sharing one live-document view across text, vector, and external membership filters, and updating columnar fields through copy-on-write overlays (`ValueImage` / `PreparedRow`) without re-tokenizing text or rebuilding HNSW graphs.
+- A composable multilingual text analysis pipeline where language analyzers can be added or swapped cleanly.
 
-Wimble started as that internal kernel and now lives in its own MIT-licensed repository.
+That single-shard kernel now lives here under the MIT license so anyone building with Zig can use or read it on its own.
 
 ---
 
@@ -36,25 +36,25 @@ Wimble started as that internal kernel and now lives in its own MIT-licensed rep
 | Area | Capabilities |
 | --- | --- |
 | **Field types** | `text`, `string` (keyword), `u64`, `i64`, `f64`, `f32`, `boolean`, `date`, `binary`, `ip`, `point` / `i64_point` / `u64_point`, `geo_point`, `geo_shape`, `json`, `vector` (dense / sparse / multi-dense) |
-| **Queries & ranking** | Boolean (`AND`/`OR`/`NOT`), phrase & slop, intervals & spans, prefix, fuzzy, regex DFA, numeric/date/IP/spatial ranges, JSON path queries, Block-Max WAND/BMW pruning, BM25 & custom scorers, highlighting, suggest, GBDT reranking |
-| **Vectors & hybrid** | Exact scan, HNSW (FP32 / scalar8 / binary quantization), multi-dense, sparse WAND, RRF & weighted hybrid fusion |
-| **Columns & updates** | Fast docvalues, optional `filter_index`, multi-field sort, keyset pagination, copy-on-write `ValueImage` / `PreparedRow` column updates |
+| **Queries and ranking** | Boolean (`AND`/`OR`/`NOT`), phrase and slop, intervals and spans, prefix, fuzzy, regex DFA, numeric/date/IP/spatial ranges, JSON path queries, Block-Max WAND/BMW pruning, BM25 and custom scorers, highlighting, suggest, GBDT reranking |
+| **Vectors and hybrid** | Exact scan, HNSW (FP32 / scalar8 / binary quantization), multi-dense, sparse WAND, RRF and weighted hybrid fusion |
+| **Columns and updates** | Fast docvalues, optional `filter_index`, multi-field sort, keyset pagination, copy-on-write `ValueImage` / `PreparedRow` column updates |
 | **Aggregations** | Terms, numeric stats, ranges, histogram, date-histogram (IANA timezones), t-digest percentiles, HyperLogLog cardinality, top-hits, composite, pipeline |
-| **Multilingual analysis** | Composable `CharFilter → Tokenizer → TokenFilter` pipeline, Unicode tokenization, Snowball stemmers, synonyms, n-gram/edge-n-gram, built-in CJK support, versioned external `Provider` API, C ABI v1 plugin header, opt-in `bmo-ko` integration |
+| **Multilingual analysis** | Composable `CharFilter -> Tokenizer -> TokenFilter` pipeline, Unicode tokenization, Snowball stemmers, synonyms, n-gram/edge-n-gram, built-in CJK support, versioned external `Provider` API, C ABI v1 plugin header, opt-in `bmo-ko` integration |
 
-For internal design, segment files, and data flow, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+For segment file layouts and internal execution flow, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
-## Limitations (`v0.1.0`)
+## Current boundaries (`v0.1.0`)
 
-Before depending on Wimble, keep these boundaries in mind:
+Wimble is still early. Please keep these boundaries in mind before adopting it:
 
-- **Pre-1.0 format & API**: On-disk segment layouts and public Zig APIs may change between `0.x` releases.
-- **Single-shard only**: Raft consensus, replication, distributed routing, and HTTP/gRPC serving are out of scope by design.
-- **Zig version**: Targets **Zig `0.17.1`** ([`mise.toml`](mise.toml)).
-- **Large disk-bound scale**: Tested on 850+ unit/contract tests and real Wikipedia/vector corpora, but multi-hundred-million-document disk-bound workloads still need more production mileage.
-- **Opt-in `bmo-ko`**: The default `wimble` package is 100% pure Zig with zero C dependencies. Turning on `-Dbmo_ko=true` lazily fetches [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko) and links its prebuilt `libbmo` shared library (`libc` is only required when you opt in).
+- **Pre-1.0 format and API**: On-disk segment layouts and public Zig APIs may change across `0.x` releases.
+- **Single-shard scope**: Replication, consensus, routing, and network serving are intentionally left to higher layers.
+- **Zig version**: Built and tested on **Zig `0.17.1`** ([`mise.toml`](mise.toml)).
+- **Large disk-bound scale**: Verified against 850+ tests and Wikipedia/vector corpora (see [`docs/benchmarks.md`](docs/benchmarks.md)), while multi-hundred-million-document disk-bound workloads still need more real-world testing.
+- **Optional `bmo-ko`**: The default package is pure Zig with zero C dependencies. Enabling `-Dbmo_ko=true` lazily fetches [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko) and links its prebuilt `libbmo` library (`libc` is only required when opted in).
 
 ---
 
@@ -128,23 +128,23 @@ pub fn main() !void {
 
 ## Runnable examples
 
-All examples are compiled and executed in CI:
+All examples are built and run in CI on every commit:
 
-| Example | What it demonstrates | Run command |
+| Example | What it shows | Run command |
 | --- | --- | --- |
-| [`examples/quickstart`](examples/quickstart/main.zig) | Minimal index creation, commit, and full-text query | `zig build run-example` (or `cd examples/quickstart && zig build run`) |
+| [`examples/quickstart`](examples/quickstart/main.zig) | Creating an index, committing, and running a text query | `zig build run-example` (or `cd examples/quickstart && zig build run`) |
 | [`examples/vector_hybrid`](examples/vector_hybrid/main.zig) | Dense HNSW k-NN and BM25 + vector RRF hybrid search | `zig build run-example-vector-hybrid` |
-| [`examples/filters_and_aggs`](examples/filters_and_aggs/main.zig) | Numeric range filter, descending sort, terms & stats aggregations | `zig build run-example-filters-and-aggs` |
-| [`examples/korean_bmo_ko`](examples/korean_bmo_ko/main.zig) | Optional `bmo-ko` Korean morphological analysis & compound-noun search | `zig build run-example-korean-bmo-ko -Dbmo_ko=true` |
+| [`examples/filters_and_aggs`](examples/filters_and_aggs/main.zig) | Numeric range filter, descending sort, terms and stats aggregations | `zig build run-example-filters-and-aggs` |
+| [`examples/korean_bmo_ko`](examples/korean_bmo_ko/main.zig) | Optional `bmo-ko` Korean morphological analysis and compound-noun search | `zig build run-example-korean-bmo-ko -Dbmo_ko=true` |
 
 ---
 
-## Multilingual analysis & `bmo-ko` integration
+## Multilingual analysis and `bmo-ko`
 
-Wimble is built to support a growing set of language analyzers through two mechanisms:
+Wimble supports multiple languages through two layers:
 
 1. **Built-in pure-Zig analyzers**: Unicode tokenization, Snowball stemmers, synonyms, character/token filters, and built-in CJK analyzers.
-2. **External analyzer providers & plugins**: Register any Zig tokenizer via `Schema.registerProvider`, load dynamic plugins using the C ABI v1 header ([`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md)), or opt in to official lazy integrations like [`bmo-ko`](https://github.com/tiger3p/bmo-ko):
+2. **External analyzer providers and plugins**: Register a Zig analyzer via `Schema.registerProvider`, load a dynamic library through the C ABI v1 header ([`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md)), or enable an official lazy integration such as [`bmo-ko`](https://github.com/tiger3p/bmo-ko):
 
 ```zig
 // build.zig
@@ -178,33 +178,36 @@ zig build test-bmo-ko -Dbmo_ko=true
 
 ---
 
-## Documentation
+## Documentation and benchmarks
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — segment layout, COW column overlays, query/vector execution, and source map
-- [`docs/query-syntax.md`](docs/query-syntax.md) — query parser grammar, ranges, fuzzy/regex, and `matchText`
-- [`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md) — C ABI v1 external tokenizer plugin contract
-- [`CHANGELOG.md`](CHANGELOG.md) — release history
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
+- [`docs/benchmarks.md`](docs/benchmarks.md) ([한국어](docs/benchmarks.ko.md)): Single-shard Wikipedia indexing, search latency, areas where Wimble is behind, and unmeasured limits
+- [`benchmarks/`](benchmarks/): Reproducible P1 core and embedded Wikipedia harnesses
+- [`ARCHITECTURE.md`](ARCHITECTURE.md): Segment layout, COW column overlays, query/vector execution, and source map
+- [`docs/query-syntax.md`](docs/query-syntax.md): Query parser grammar, ranges, fuzzy/regex, and `matchText`
+- [`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md): C ABI v1 external tokenizer plugin contract
+- [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
 
 ### `wimble` vs `wimble_kernel`
 
 - **`wimble`** ([`src/lib.zig`](src/lib.zig)): Standard embedded API (`Schema`, `IndexWriter`, `IndexReader`, `Snapshot`, `query_parser`, `vector`, `aggregation`, `highlight`, `suggest`).
-- **`wimble_kernel`** ([`src/kernel.zig`](src/kernel.zig)): Low-level building blocks (`NativeBase`, `TrackedWriter`, `ValueImage`, `PreparedRow`, `PreparedCorpus`, `Frame`, checkpoint export/compaction) exported directly with zero wrapper overhead for search servers built on Wimble.
+- **`wimble_kernel`** ([`src/kernel.zig`](src/kernel.zig)): Low-level primitives (`NativeBase`, `TrackedWriter`, `ValueImage`, `PreparedRow`, `PreparedCorpus`, `Frame`, checkpoint export and compaction) for servers built on Wimble.
 
 ---
 
-## Building & testing
+## Building and testing
 
 ```sh
 zig build                          # Install headers and license notices
-zig build test --summary all       # Full pure-Zig test suite + examples
+zig build test --summary all       # Pure-Zig test suite and examples
+zig build check-benchmarks         # Compile benchmark targets
 zig build test -Dtest-filter=bm25  # Focused test subset
 zig build test-bmo-ko -Dbmo_ko=true
 ```
+
+Bug reports, questions, and pull requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) to get started.
 
 ---
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).  
-Third-party notices are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+MIT. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

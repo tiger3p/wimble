@@ -29,8 +29,10 @@ jobs:
       - name: Build install artifacts (pure Zig, zero C deps)
         run: zig build
 
-      - name: Run full Wimble test suite and pure-Zig examples
-        run: zig build test --summary all
+      - name: Run full Wimble test suite, examples, and benchmark compile checks
+        run: |
+          zig build test --summary all
+          zig build check-benchmarks --summary all
 
       - name: Verify standalone quickstart package
         working-directory: examples/quickstart

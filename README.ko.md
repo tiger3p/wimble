@@ -14,20 +14,20 @@
 
 **Wimble**은 C 의존성 없이 순수 Zig로 작성한 임베디드 전문·컬럼·벡터 검색 라이브러리입니다.
 
-Elasticsearch 같은 독립 서버가 아니라 Lucene이나 Tantivy에 가까운 **단일 샤드 검색 라이브러리**입니다. Zig 애플리케이션에 직접 내장해서 쓰거나, Burnish 같은 분산 검색 서버의 샤드 커널로 조합해 씁니다.
+독립 실행형 네트워크 서버가 아니라 **단일 샤드 검색 라이브러리**입니다. Zig 프로그램에 바로 내장해 쓰거나, [Burnish](https://github.com/tiger3p/burnish) 같은 분산 검색 서버의 샤드 커널로 조합해 사용할 수 있습니다.
 
 ---
 
-## 왜 만들었는가
+## 만든 이유
 
-분산 검색·관계 엔진(**Burnish**)을 만들면서, 바이트 포맷부터 메모리 할당·취소 제어·스냅샷 수명까지 밑바닥을 직접 통제할 수 있는 단일 샤드 검색 코어가 필요했습니다.
+Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레이아웃까지 직접 파악하고 다룰 수 있는 단일 샤드 검색 코어가 필요했습니다.
 
-- Zig 바이너리에 검색 기능을 넣으려고 JVM을 띄우거나 C/C++ 빌드 체인을 끌고 오고 싶지 않았습니다.
-- 모든 할당(`std.mem.Allocator`), 모든 I/O(`std.Io`), 불변 스냅샷 수명을 호출자가 명시적으로 쥐고 제어할 수 있어야 했습니다.
-- 기존 검색 라이브러리에 바깥에서 억지로 붙이기 까다로운 기능들(분산 전역 BM25 통계 주입, 전문·벡터·외부 멤버십 필터가 공유하는 단일 라이브 문서 집합, 본문 재토큰화나 HNSW 재구축 없는 `ValueImage` / `PreparedRow` 컬럼 COW 업데이트)을 처음부터 커널 안에 넣고 싶었습니다.
-- 공백 분리 위주의 영어 중심 구조에 언어별 분석기를 덧대는 대신, 여러 언어의 형태소 분석기와 토크나이저를 깔끔하게 갈아 끼울 수 있는 다국어 분석 파이프라인이 필요했습니다.
+- Zig 바이너리에 검색 기능을 넣을 때 별도 런타임이나 C/C++ 빌드 연결 없이 순수 Zig로 붙이고 싶었습니다.
+- 모든 메모리 할당(`std.mem.Allocator`), I/O 핸들(`std.Io`), 불변 스냅샷 수명을 호출자가 직접 제어할 수 있는 구조를 원했습니다.
+- 분산 전역 BM25 통계 주입, 전문·벡터·외부 멤버십 필터가 공유하는 단일 라이브 문서 집합, 본문 재토큰화나 HNSW 재구축 없는 `ValueImage` / `PreparedRow` 컬럼 COW 업데이트처럼 바깥에서 덧붙이기 까다로운 기능을 처음부터 커널 안에 설계했습니다.
+- 여러 언어의 형태소 분석기와 토크나이저를 자연스럽게 붙이고 교체할 수 있는 다국어 분석 파이프라인도 함께 넣었습니다.
 
-그렇게 만든 단일 샤드 커널을 MIT 라이선스로 따로 떼어낸 저장소가 Wimble입니다.
+그렇게 만든 단일 샤드 코어를 MIT 라이선스로 분리해, Zig 프로젝트 어디서든 따로 가져다 쓰거나 코드를 살펴볼 수 있게 두었습니다.
 
 ---
 
@@ -36,25 +36,25 @@ Elasticsearch 같은 독립 서버가 아니라 Lucene이나 Tantivy에 가까�
 | 영역 | 지원 기능 |
 | --- | --- |
 | **필드 타입** | `text`, `string` (keyword), `u64`, `i64`, `f64`, `f32`, `boolean`, `date`, `binary`, `ip`, `point` / `i64_point` / `u64_point`, `geo_point`, `geo_shape`, `json`, `vector` (Dense / Sparse / Multi-Dense) |
-| **쿼리·랭킹** | Boolean(`AND`/`OR`/`NOT`), Phrase & Slop, Interval & Span, Prefix, Fuzzy, Regex DFA, 숫자·날짜·IP·공간 범위, JSON 경로 쿼리, Block-Max WAND/BMW 가지치기, BM25 및 커스텀 스코어러, 하이라이팅, 자동완성(Suggest), GBDT 리랭킹 |
-| **벡터·하이브리드** | Exact Scan, HNSW(FP32 / scalar8 / binary 양자화), Multi-Dense, Sparse WAND, RRF 및 가중 결합 하이브리드 검색 |
-| **컬럼·부분 갱신** | Fast DocValues, 선택적 `filter_index`, 다중 필드 정렬, 키셋 페이지네이션, 본문 재색인 없는 COW `ValueImage` / `PreparedRow` 컬럼 업데이트 |
+| **쿼리와 랭킹** | Boolean(`AND`/`OR`/`NOT`), Phrase와 Slop, Interval과 Span, Prefix, Fuzzy, Regex DFA, 숫자·날짜·IP·공간 범위, JSON 경로 쿼리, Block-Max WAND/BMW 가지치기, BM25 및 커스텀 스코어러, 하이라이팅, 자동완성(Suggest), GBDT 리랭킹 |
+| **벡터와 하이브리드** | Exact Scan, HNSW(FP32 / scalar8 / binary 양자화), Multi-Dense, Sparse WAND, RRF 및 가중 결합 하이브리드 검색 |
+| **컬럼과 부분 갱신** | Fast DocValues, 선택적 `filter_index`, 다중 필드 정렬, 키셋 페이지네이션, 본문 재색인 없는 COW `ValueImage` / `PreparedRow` 컬럼 업데이트 |
 | **집계(Aggregation)** | Terms, Numeric Stats, Ranges, Histogram, Date Histogram(IANA 타임존), t-digest Percentiles, HyperLogLog Cardinality, Top Hits, Composite, Pipeline |
-| **다국어 분석** | 조합 가능한 `CharFilter → Tokenizer → TokenFilter` 파이프라인, 유니코드 토크나이징, Snowball 어간 추출, 동의어, n-gram/edge-n-gram, 내장 CJK 분석, 버전 관리되는 외부 `Provider` API, C ABI v1 플러그인 헤더, 옵션 `bmo-ko` 통합 |
+| **다국어 분석** | 조합 가능한 `CharFilter -> Tokenizer -> TokenFilter` 파이프라인, 유니코드 토크나이징, Snowball 어간 추출, 동의어, n-gram/edge-n-gram, 내장 CJK 분석, 버전 관리되는 외부 `Provider` API, C ABI v1 플러그인 헤더, 옵션 `bmo-ko` 통합 |
 
 내부 세그먼트 구조와 실행 흐름은 [`ARCHITECTURE.md`](ARCHITECTURE.md)에 정리되어 있습니다.
 
 ---
 
-## 현재 한계 (`v0.1.0`)
+## 현재 범위와 한계 (`v0.1.0`)
 
-아직 `0.1.0`입니다. 쓰기 전에 아래 사항을 미리 확인하는 편이 좋습니다.
+아직 `0.1.0` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
 
-- **포맷과 API 변경 가능성**: `v1.0.0` 전까지는 온디스크 세그먼트 포맷이나 공개 Zig API가 바뀔 수 있습니다.
-- **단일 샤드 전용**: Raft 합의, 복제, 샤딩 라우팅, HTTP 서버는 의도적으로 범위 밖에 둡니다.
-- **Zig 버전**: 현재 **Zig `0.17.1`**([`mise.toml`](mise.toml))을 기준으로 테스트합니다.
-- **초대규모 디스크 I/O 구간**: 850개 이상의 단위·계약 테스트와 실제 위키/벡터 코퍼스 실측을 통과했지만, 수억 건 규모로 RAM을 크게 넘기는 디스크 바운드 실전 운영 경험은 앞으로 더 쌓아야 합니다.
-- **`bmo-ko` 옵션 사용 시**: 기본 `wimble` 패키지는 100% 순수 Zig(C 의존성 0)입니다. `-Dbmo_ko=true`를 켤 때만 [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko)를 lazy 의존성으로 받아 프리빌드 `libbmo` 공유 라이브러리를 링크합니다(`libc`도 이때만 필요).
+- **포맷과 API 변경 가능성**: `v1.0.0` 전까지는 온디스크 세그먼트 포맷과 공개 Zig API가 바뀔 수 있습니다.
+- **단일 샤드 전용**: 복제, 합의, 라우팅, 네트워크 서버 기능은 상위 계층에 맡깁니다.
+- **Zig 버전**: 현재 **Zig `0.17.1`**([`mise.toml`](mise.toml)) 기준으로 빌드하고 테스트합니다.
+- **대규모 디스크 I/O 구간**: 850개 이상의 테스트와 위키·벡터 데이터로 검증하고 있지만([`docs/benchmarks.ko.md`](docs/benchmarks.ko.md)), 수억 건 규모로 RAM을 크게 넘는 디스크 I/O 환경은 더 많은 실전 검증이 필요합니다.
+- **`bmo-ko` 선택 사용 시**: 기본 `wimble` 패키지는 100% 순수 Zig(C 의존성 0)입니다. `-Dbmo_ko=true`를 켤 때만 [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko)를 lazy 의존성으로 받아 프리빌드 `libbmo`를 링크합니다(`libc`도 이때만 필요).
 
 ---
 
@@ -128,23 +128,23 @@ pub fn main() !void {
 
 ## 실행 가능한 예제
 
-모든 예제는 CI에서 매 커밋마다 컴파일·실행을 검증합니다.
+모든 예제는 CI에서 커밋마다 컴파일과 실행을 확인합니다.
 
 | 예제 | 다루는 내용 | 실행 명령 |
 | --- | --- | --- |
-| [`examples/quickstart`](examples/quickstart/main.zig) | 최소 인덱스 생성·커밋·전문 검색 | `zig build run-example` (또는 `cd examples/quickstart && zig build run`) |
-| [`examples/vector_hybrid`](examples/vector_hybrid/main.zig) | Dense HNSW k-NN 및 BM25 + 벡터 RRF 하이브리드 검색 | `zig build run-example-vector-hybrid` |
-| [`examples/filters_and_aggs`](examples/filters_and_aggs/main.zig) | 숫자 범위 필터, 내림차순 정렬, Terms·Stats 집계 | `zig build run-example-filters-and-aggs` |
-| [`examples/korean_bmo_ko`](examples/korean_bmo_ko/main.zig) | 옵션 `bmo-ko` 한국어 형태소 분석 및 복합명사 검색 | `zig build run-example-korean-bmo-ko -Dbmo_ko=true` |
+| [`examples/quickstart`](examples/quickstart/main.zig) | 인덱스 생성, 커밋, 기본 전문 검색 | `zig build run-example` (또는 `cd examples/quickstart && zig build run`) |
+| [`examples/vector_hybrid`](examples/vector_hybrid/main.zig) | Dense HNSW k-NN과 BM25 + 벡터 RRF 하이브리드 검색 | `zig build run-example-vector-hybrid` |
+| [`examples/filters_and_aggs`](examples/filters_and_aggs/main.zig) | 숫자 범위 필터, 내림차순 정렬, Terms와 Stats 집계 | `zig build run-example-filters-and-aggs` |
+| [`examples/korean_bmo_ko`](examples/korean_bmo_ko/main.zig) | 옵션 `bmo-ko` 한국어 형태소 분석과 복합명사 검색 | `zig build run-example-korean-bmo-ko -Dbmo_ko=true` |
 
 ---
 
 ## 다국어 분석기와 `bmo-ko` 선택 사용
 
-Wimble은 앞으로 다양한 언어별 분석기를 추가·교체할 수 있도록 두 가지 경로를 제공합니다.
+Wimble은 두 가지 경로로 여러 언어의 텍스트 분석을 지원합니다.
 
 1. **기본 내장 순수 Zig 분석기**: 유니코드 토크나이저, Snowball 어간 추출, 동의어, 문자/토큰 필터 및 내장 CJK 분석기.
-2. **외부 프로바이더 & 플러그인**: Zig에서 `Schema.registerProvider`로 커스텀 분석기를 등록하거나, C ABI v1 규격([`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md))으로 동적 플러그인을 붙일 수 있습니다. 한국어 문맥 기반 형태소 분석기 [`bmo-ko`](https://github.com/tiger3p/bmo-ko)는 공식 옵션 통합으로 바로 켤 수 있습니다:
+2. **외부 프로바이더와 플러그인**: Zig 코드에서 `Schema.registerProvider`로 분석기를 등록하거나, C ABI v1 규격([`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md))으로 동적 플러그인을 연결할 수 있습니다. 한국어 형태소 분석기 [`bmo-ko`](https://github.com/tiger3p/bmo-ko)는 공식 옵션 통합으로 바로 켤 수 있습니다:
 
 ```zig
 // build.zig
@@ -178,18 +178,19 @@ zig build test-bmo-ko -Dbmo_ko=true
 
 ---
 
-## 문서
+## 문서와 벤치마크
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — 세그먼트 파일 레이아웃, COW 컬럼 오버레이, 쿼리·벡터 실행 흐름, 디렉토리 구조
-- [`docs/query-syntax.md`](docs/query-syntax.md) — 쿼리 파서 문법, 범위·퍼지·정규식, 리터럴 매칭(`matchText`)
-- [`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md) — 외부 토크나이저 플러그인 C ABI v1 규격
-- [`CHANGELOG.md`](CHANGELOG.md) — 릴리스 이력
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
+- [`docs/benchmarks.ko.md`](docs/benchmarks.ko.md) ([English](docs/benchmarks.md)): 단일 샤드 위키 색인·검색 실측, 뒤처지는 구간, 아직 측정하지 못한 범위
+- [`benchmarks/`](benchmarks/): 로컬에서 다시 실행할 수 있는 P1 코어 및 임베디드 위키 벤치마크
+- [`ARCHITECTURE.md`](ARCHITECTURE.md): 세그먼트 파일 레이아웃, COW 컬럼 오버레이, 쿼리·벡터 실행 흐름, 디렉토리 구조
+- [`docs/query-syntax.md`](docs/query-syntax.md): 쿼리 파서 문법, 범위·퍼지·정규식, 리터럴 매칭(`matchText`)
+- [`docs/tokenizer-plugins.md`](docs/tokenizer-plugins.md): 외부 토크나이저 플러그인 C ABI v1 규격
+- [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
 
-### `wimble` vs `wimble_kernel`
+### `wimble`과 `wimble_kernel`
 
 - **`wimble`** ([`src/lib.zig`](src/lib.zig)): 일반적인 임베디드 검색 API (`Schema`, `IndexWriter`, `IndexReader`, `Snapshot`, `query_parser`, `vector`, `aggregation`, `highlight`, `suggest`).
-- **`wimble_kernel`** ([`src/kernel.zig`](src/kernel.zig)): Wimble 위에 검색 서버를 올릴 때 래퍼 비용 없이 `NativeBase`, `TrackedWriter`, `ValueImage`, `PreparedRow`, `PreparedCorpus`, `Frame`, 체크포인트·컴팩션 프리미티브를 직접 조합하기 위한 저수준 모듈입니다.
+- **`wimble_kernel`** ([`src/kernel.zig`](src/kernel.zig)): Wimble 위에 검색 서버를 올릴 때 `NativeBase`, `TrackedWriter`, `ValueImage`, `PreparedRow`, `PreparedCorpus`, `Frame`, 체크포인트·컴팩션 프리미티브를 직접 조합하기 위한 저수준 모듈입니다.
 
 ---
 
@@ -197,14 +198,16 @@ zig build test-bmo-ko -Dbmo_ko=true
 
 ```sh
 zig build                          # 헤더 및 라이선스 고지 설치
-zig build test --summary all       # 순수 Zig 전체 테스트 + 예제 실행
+zig build test --summary all       # 순수 Zig 전체 테스트와 예제 실행
+zig build check-benchmarks         # 벤치마크 타깃 컴파일 확인
 zig build test -Dtest-filter=bm25  # 특정 테스트만 빠르게 실행
 zig build test-bmo-ko -Dbmo_ko=true
 ```
+
+질문, 버그 제보, 작은 개선 PR 모두 환영합니다. 자세한 내용은 [`CONTRIBUTING.md`](CONTRIBUTING.md)를 참고해 주세요.
 
 ---
 
 ## 라이선스
 
-**MIT License** — 전문은 [`LICENSE`](LICENSE)를 참고하세요.  
-서드파티 코드 및 테스트 데이터 고지는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에 정리되어 있습니다.
+**MIT License**입니다. 전문은 [`LICENSE`](LICENSE), 서드파티 고지는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에 있습니다.

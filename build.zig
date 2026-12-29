@@ -242,6 +242,41 @@ pub fn build(b: *std.Build) void {
         b.step(ex.step, ex.desc).dependOn(&run_ex.step);
     }
 
+    const check_benchmarks = b.step("check-benchmarks", "Compile the embedded core benchmark targets");
+    const p1_bench_exe = b.addExecutable(.{
+        .name = "wimble-p1-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/p1_core/wimble_p1_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
+        }),
+    });
+    const embedded_wiki_exe = b.addExecutable(.{
+        .name = "wimble-embedded-wiki-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/embedded-wiki/zig.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
+        }),
+    });
+    const korean_bridge_lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "wimble-korean-bridge",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/embedded-wiki/korean_bridge.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = if (target.result.os.tag == .linux) true else null,
+            .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
+        }),
+    });
+    check_benchmarks.dependOn(&p1_bench_exe.step);
+    check_benchmarks.dependOn(&embedded_wiki_exe.step);
+    check_benchmarks.dependOn(&korean_bridge_lib.step);
+
     const test_step = b.step("test", "Run all Wimble unit, contract, built-in analyzer, and example tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_kernel_tests.step);
