@@ -46,6 +46,25 @@ Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레�
 
 ---
 
+## 벤치마크 요약
+
+영문 위키백과 실기사 127,284건(원문 `1.75 GB`, Apple M1 16 GiB, `4t_256m` 2패스 인터리빙 중앙값, `oracle_errors = 0`) 기준입니다.
+
+| 항목 | Wimble (`10 segs`) | Tantivy 0.27.0 (`5 segs`) | Lucene 10.5.2 (`8 segs`) |
+| --- | ---: | ---: | ---: |
+| 색인 `commit / drained` | 19.2 / 19.2 s | 18.1 / 22.4 s | 34.3 / 41.3 s |
+| 색인 Peak RSS (`4t` / `1t`) | 679 / 301 MiB | 1,441 / 1,098 MiB | 3,172 / 2,374 MiB |
+| 단일어 (`science`, 13.5K건) | 26.4 us | 61.2 us | 80.2 us |
+| 구문 (`"united states"`, 57.3K건) | 4.96 ms | 5.77 ms | 6.29 ms |
+| 범위+단어 (`range_and_term`, 17K건) | 398 us | 707 us | 656 us |
+| 퍼지 (`fuzzy1_histry`, 36.9K건) | 1.32 ms | 6.20 ms | 2.23 ms |
+| 숫자 집계 `stats` / `histogram` (36.9K건) | 112 / 139 us | 159 / 195 us | 320 / 357 us |
+| 저장 원문 Fetch (`title` + `body`, Top-10) | 90.7 us | 217.7 us | 1,462 us |
+
+`4t_256m` 기준 전체 27개 질의 중 Tantivy 대비 19/27(`1t_256m`: 21/27), Lucene 대비 25/27에서 앞섰습니다. 일부 OR·3~4단어 AND·prefix 질의(`prefix_scien`, `or_4term_wand`)는 Tantivy나 Lucene이 빠르고, 온디스크 인덱스(`1,844 MiB`)는 7.7~9.4% 더 큽니다. 전체 27개 질의 표와 실행 조건은 [`docs/benchmarks.ko.md`](docs/benchmarks.ko.md)에 있습니다.
+
+---
+
 ## 현재 범위와 한계 (`v0.1.0`)
 
 아직 `0.1.0` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
@@ -122,6 +141,30 @@ pub fn main() !void {
     const hits = try reader.search(arena_state.allocator(), query, 10);
     std.debug.print("matched {d} doc(s)\n", .{hits.len});
 }
+```
+
+### 3. BM25 + HNSW 하이브리드 검색
+
+전문 필드와 Dense/Sparse 벡터 필드가 같은 스키마, 세그먼트, 스냅샷을 공유합니다(전체 실행 파일: [`examples/vector_hybrid/main.zig`](examples/vector_hybrid/main.zig)):
+
+```zig
+const title = try schema.addField(.{ .name = "title", .type = .text, .stored = true });
+const embedding = try schema.addField(.{
+    .name = "embedding",
+    .type = .vector,
+    .vector_kind = .dense,
+    .dimensions = 4,
+    .vector_index = .{ .algorithm = .hnsw },
+});
+
+// ... `writer.addDocument(...)` 및 `writer.commit()`으로 색인 ...
+
+const query_vec = [_]f32{ 0.90, 0.15, 0.35, 0.00 };
+const lexical = try wimble.query_parser.parse(arena, &reader.schema, "search OR hnsw");
+const hybrid_hits = try reader.hybrid(arena, lexical, embedding, &query_vec, 3, null, .{
+    .rrf_k = 60,
+    .vector_search = .{ .mode = .automatic },
+});
 ```
 
 ---

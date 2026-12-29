@@ -46,6 +46,25 @@ For segment file layouts and internal execution flow, see [`ARCHITECTURE.md`](AR
 
 ---
 
+## Benchmarks (summary)
+
+Single-shard measurements on 127,284 English Wikipedia articles (`1.75 GB` raw body, Apple M1 16 GiB, `4t_256m`, median of 2 interleaved passes, `oracle_errors = 0`).
+
+| Metric | Wimble (`10 segs`) | Tantivy 0.27.0 (`5 segs`) | Lucene 10.5.2 (`8 segs`) |
+| --- | ---: | ---: | ---: |
+| Indexing `commit / drained` | 19.2 / 19.2 s | 18.1 / 22.4 s | 34.3 / 41.3 s |
+| Indexing Peak RSS (`4t` / `1t`) | 679 / 301 MiB | 1,441 / 1,098 MiB | 3,172 / 2,374 MiB |
+| Single term (`science`, 13.5K hits) | 26.4 us | 61.2 us | 80.2 us |
+| Phrase (`"united states"`, 57.3K hits) | 4.96 ms | 5.77 ms | 6.29 ms |
+| Range + term (`range_and_term`, 17K hits) | 398 us | 707 us | 656 us |
+| Fuzzy (`fuzzy1_histry`, 36.9K hits) | 1.32 ms | 6.20 ms | 2.23 ms |
+| Numeric `stats` / `histogram` (36.9K hits) | 112 / 139 us | 159 / 195 us | 320 / 357 us |
+| Stored fetch (`title` + `body`, Top-10) | 90.7 us | 217.7 us | 1,462 us |
+
+At `4t_256m`, Wimble leads on 19/27 queries vs Tantivy (`1t_256m`: 21/27) and 25/27 vs Lucene. It trails on some OR, 3–4 term AND, and prefix queries (`prefix_scien`, `or_4term_wand`), and its on-disk index (`1,844 MiB`) is 7.7–9.4% larger. Full 27-query tables, setup details, and unmeasured ranges are in [`docs/benchmarks.md`](docs/benchmarks.md).
+
+---
+
 ## Current boundaries (`v0.1.0`)
 
 Wimble is still early. Please keep these boundaries in mind before adopting it:
@@ -122,6 +141,30 @@ pub fn main() !void {
     const hits = try reader.search(arena_state.allocator(), query, 10);
     std.debug.print("matched {d} doc(s)\n", .{hits.len});
 }
+```
+
+### 3. BM25 + HNSW hybrid search
+
+Text and dense/sparse vectors share the same schema, segments, and reader snapshot (full runnable file in [`examples/vector_hybrid/main.zig`](examples/vector_hybrid/main.zig)):
+
+```zig
+const title = try schema.addField(.{ .name = "title", .type = .text, .stored = true });
+const embedding = try schema.addField(.{
+    .name = "embedding",
+    .type = .vector,
+    .vector_kind = .dense,
+    .dimensions = 4,
+    .vector_index = .{ .algorithm = .hnsw },
+});
+
+// ... index documents with `writer.addDocument(...)` and `writer.commit()` ...
+
+const query_vec = [_]f32{ 0.90, 0.15, 0.35, 0.00 };
+const lexical = try wimble.query_parser.parse(arena, &reader.schema, "search OR hnsw");
+const hybrid_hits = try reader.hybrid(arena, lexical, embedding, &query_vec, 3, null, .{
+    .rrf_k = 60,
+    .vector_search = .{ .mode = .automatic },
+});
 ```
 
 ---
