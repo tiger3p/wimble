@@ -1,0 +1,5 @@
+{"meta":{"date":["1969-12-31T23:59:59.999999Z","1970-01-02T00:00:00Z","1970-01-01T09:00:00+09:00"],"tags":["z","a","z"]},"id":0,"body":"Stored BODY","blob":{"hex":"ff00"},"vector":[1,0]}
+{"meta":{"date":0,"tags":["a","a"]},"id":1,"body":"Stored BODY","blob":{"hex":"ff00"},"vector":[1,0]}
+{"meta":{"date":["1970-01-02T00:00:00Z",true,1.5],"tags":""},"id":2,"body":"Stored BODY","blob":{"hex":"ff00"},"vector":[1,0]}
+{"meta":{"date":18446744073709551615,"tags":"é"},"id":3,"body":"Stored BODY","blob":{"hex":"ff00"},"vector":[1,0]}
+{"meta":{},"id":4,"body":"Stored BODY","blob":{"hex":"ff00"},"vector":[1,0]}

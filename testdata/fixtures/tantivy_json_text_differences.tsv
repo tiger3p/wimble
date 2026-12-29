@@ -1,0 +1,7 @@
+meta.arr:"red fox"~1		
+meta.arr:"red fox"~10		
+meta.s:123	0	0:1.7368788
+meta.s:"123"	0	0:1.7368788
+meta.title:red*		
+meta.title:red~1		
+meta.n:[123 TO 124]	ERROR Unsupported query: Range query are not supported on json field.

@@ -1,0 +1,4 @@
+{"meta":{"n":9007199254740993,"a.b":"literal","a":{"b":"nested"},"flag":true,"arr":[{"x":1,"y":10},{"x":10,"y":1}],"texts":["raw text","raw text"],"null":null},"expanded":{"a.b":"expanded"}}
+{"meta":{"n":9007199254740992,"flag":false,"s":"other","float":1.25},"expanded":{"a.b":"expanded"}}
+{"meta":{"n":18446744073709551615,"empty":[],"obj":{},"texts":"second"},"expanded":{"a.b":"expanded"}}
+{"meta":{},"expanded":{"a.b":"expanded"}}

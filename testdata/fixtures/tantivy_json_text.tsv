@@ -1,0 +1,12 @@
+meta.title:red	0,1	1:1.2078604,0:0.99994993
+meta.title:"red fox"	0,1	0:1.9998999,1:1.9998999
+meta.other:"red fox"	2	2:3.4737575
+meta.arr:"red fox"		
+meta.a\.b:literal	0	0:1.7368788
+meta.a.b:nested	0	0:1.7368788
+meta.a.b:literal		
+meta.emoji:😀	0	0:1.7368788
+meta.n:123	0	0:1.7368788
+meta.flag:true	2	2:1.7368788
+expanded.a.b:"red fox"	0,1	0:1.3862944,1:1.3862944
+expanded.a\.b:"red fox"	0,1	0:1.3862944,1:1.3862944

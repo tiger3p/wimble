@@ -1,0 +1,14 @@
+.{
+    .name = .wimble_quickstart,
+    .version = "0.1.0",
+    .fingerprint = 0x98a33537335dec7d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .wimble = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.zig",
+    },
+}

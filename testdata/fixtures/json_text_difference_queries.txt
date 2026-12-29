@@ -1,0 +1,7 @@
+meta.arr:"red fox"~1
+meta.arr:"red fox"~10
+meta.s:123
+meta.s:"123"
+meta.title:red*
+meta.title:red~1
+meta.n:[123 TO 124]

@@ -1,0 +1,14 @@
+meta.n:9007199254740993	0	0:1.7368788
+meta.n:9007199254740992	1	1:1.7368788
+meta.n:18446744073709551615	2	2:1.7368788
+meta.flag:true	0	0:1.7368788
+meta.flag:false	1	1:1.7368788
+meta.float:1.25	1	1:1.7368788
+meta.a\.b:literal	0	0:1.7368788
+meta.a.b:nested	0	0:1.7368788
+expanded.a.b:expanded	0,1,2,3	0:0.10536056,1:0.10536056,2:0.10536056,3:0.10536056
+expanded.a\.b:expanded	0,1,2,3	0:0.10536056,1:0.10536056,2:0.10536056,3:0.10536056
+meta.arr.x:1 AND meta.arr.y:1	0	0:3.4737575
+meta.texts:"raw text"	0	0:2.098012
+meta.texts:second	2	2:1.7368788
+meta.s:other	1	1:1.7368788

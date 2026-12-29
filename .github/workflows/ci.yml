@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build install artifacts (pure Zig, zero C deps)
+        run: zig build
+
+      - name: Run full Wimble test suite
+        run: zig build test --summary all
+
+      - name: Verify standalone quickstart package
+        working-directory: examples/quickstart
+        run: zig build run
+
+      - name: Verify optional bmo-ko integration & C ABI plugin
+        run: |
+          zig build bmo-ko-plugin -Dbmo_ko=true --summary all
+          zig build test-bmo-ko -Dbmo_ko=true --summary all

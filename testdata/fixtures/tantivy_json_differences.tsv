@@ -1,0 +1,3 @@
+meta.n:(9007199254740993 OR 18446744073709551615)	Tantivy0.22.1 SyntaxError	Zig explicit scoped grammar: docs0,2
+meta.n:[9007199254740992 TO 9007199254740993]	Tantivy0.22.1 UnsupportedQuery: Range query are not supported on json field	Zig exact typed scan: docs0,1
+meta.n:{9007199254740992 TO 9007199254740993]	Tantivy0.22.1 UnsupportedQuery: Range query are not supported on json field	Zig exact typed scan: doc0

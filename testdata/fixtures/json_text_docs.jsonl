@@ -1,0 +1,4 @@
+{"meta":{"title":"RED fox","arr":["red","fox"],"a.b":"literal","a":{"b":"nested"},"emoji":"\uD83D\uDE00","n":123,"s":"123"},"expanded":{"a.b":"red fox"}}
+{"meta":{"title":"red red fox","n":124},"expanded":{"a":{"b":"red fox"}}}
+{"meta":{"other":"red fox","flag":true},"expanded":{}}
+{"meta":{},"expanded":{}}

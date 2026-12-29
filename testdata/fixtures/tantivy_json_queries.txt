@@ -1,0 +1,14 @@
+meta.n:9007199254740993
+meta.n:9007199254740992
+meta.n:18446744073709551615
+meta.flag:true
+meta.flag:false
+meta.float:1.25
+meta.a\.b:literal
+meta.a.b:nested
+expanded.a.b:expanded
+expanded.a\.b:expanded
+meta.arr.x:1 AND meta.arr.y:1
+meta.texts:"raw text"
+meta.texts:second
+meta.s:other

@@ -1,0 +1,9 @@
+n	5	11	Some(1.0)	Some(3.0)
+neg	3	-6	Some(-3.0)	Some(-1.0)
+float	3	8	Some(1.5)	Some(4.0)
+bool	0	0	None	None
+big	1	9007199254740992	Some(9007199254740992.0)	Some(9007199254740992.0)
+tag	a	3
+tag.a	9	20	Some(1.0)	Some(3.0)
+tag	b	1
+tag.b	4	9	Some(1.0)	Some(3.0)

@@ -1,0 +1,4 @@
+{"meta":{"n":[3,1,3,2],"tag":["b","a","a"],"neg":[-2,-1],"float":[1.5,2.5],"bool":[true,false],"big":9007199254740993}}
+{"meta":{"n":[2],"tag":["a"],"neg":[-3],"bool":true}}
+{"meta":{"n":["2",true],"float":4}}
+{"meta":{}}

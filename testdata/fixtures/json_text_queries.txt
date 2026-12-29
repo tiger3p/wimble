@@ -1,0 +1,12 @@
+meta.title:red
+meta.title:"red fox"
+meta.other:"red fox"
+meta.arr:"red fox"
+meta.a\.b:literal
+meta.a.b:nested
+meta.a.b:literal
+meta.emoji:😀
+meta.n:123
+meta.flag:true
+expanded.a.b:"red fox"
+expanded.a\.b:"red fox"
