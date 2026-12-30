@@ -26,10 +26,12 @@ jobs:
       - name: Build install artifacts (pure Zig, zero C deps)
         run: zig build
 
-      - name: Run full Wimble test suite, examples, and benchmark compile checks
+      - name: Run full Wimble test suite, examples, and cross-target compile checks
         run: |
           zig build test --summary all
           zig build check-benchmarks --summary all
+          zig build check-benchmarks -Dtarget=aarch64-macos --summary all
+          zig build check-benchmarks -Dtarget=aarch64-linux --summary all
 
       - name: Verify standalone quickstart package
         working-directory: examples/quickstart
@@ -43,7 +45,7 @@ jobs:
 
   test-macos:
     name: Test (macos-latest)
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
