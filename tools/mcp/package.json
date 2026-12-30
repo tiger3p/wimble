@@ -1,0 +1,35 @@
+{
+  "name": "wimble-mcp",
+  "version": "0.2.2",
+  "description": "Zero-dependency MCP stdio server for embedded Wimble full-text and vector indices",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "wimble-mcp": "wimble-mcp.mjs"
+  },
+  "files": [
+    "wimble-mcp.mjs",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tiger3p/wimble.git",
+    "directory": "tools/mcp"
+  },
+  "keywords": [
+    "wimble",
+    "mcp",
+    "model-context-protocol",
+    "search",
+    "bm25",
+    "vector-search",
+    "embedded"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node ./wimble-mcp.mjs",
+    "test:e2e": "node ./test_e2e.mjs"
+  }
+}

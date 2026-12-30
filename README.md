@@ -65,7 +65,34 @@ At `4t_256m`, Wimble leads on 19/27 queries vs Tantivy (`1t_256m`: 21/27) and 25
 
 ---
 
-## Current boundaries (`v0.2.1`)
+## Install
+
+Use Wimble directly from Python, CLI, MCP, C, or Zig:
+
+- **Python (`cp311-abi3` native wheel, zero external deps)**:
+  ```sh
+  pip install wimble
+  ```
+- **Homebrew (macOS arm64 & Linux x86_64/arm64 — CLI + `libwimble` + headers + MCP)**:
+  ```sh
+  brew install tiger3p/tap/wimble
+  ```
+- **Prebuilt tarball installer (SHA-256 verified)**:
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/tiger3p/wimble/main/scripts/install.sh | sh
+  ```
+- **MCP server (Node.js 22+, zero npm dependencies)**:
+  ```sh
+  npx -y wimble-mcp
+  ```
+- **Zig package (Zig `0.17.1`, pure Zig, zero C deps)**:
+  ```sh
+  zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
+  ```
+
+---
+
+## Current boundaries (`v0.2.2`)
 
 Wimble is still early. Please keep these boundaries in mind before adopting it:
 
@@ -85,7 +112,7 @@ Wimble is still early. Please keep these boundaries in mind before adopting it:
 Requires **Zig `0.17.1`**.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.1
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
 ```
 
 Wire the module in `build.zig`:
@@ -168,6 +195,13 @@ const hybrid_hits = try reader.hybrid(arena, lexical, embedding, &query_vec, 3, 
 });
 ```
 
+### 4. Python, CLI, C ABI, and MCP
+
+- **Python (`bindings/python/`)**: Native `cp311-abi3` C extension over `include/wimble.h` binary C ABI v1 — zero JSON on hot paths, zero-copy `float32`/`uint32` buffer protocol (`numpy.ndarray`, `array('f')`, `memoryview`), GIL released around queries and batch ingest, lock-free concurrent `Reader`, and reusable `PreparedQuery`. On Apple M1 (`ReleaseFast`, 10,000 docs, 128-dim HNSW): `26.2 us` p50 `search_prepared` (`fetch_docs=False`), `7.1 us` p50 `agg_stats`, `318 us` p50 128-dim `knn`, `66,100 QPS` across 4 Python threads. See [`bindings/python/README.md`](bindings/python/README.md).
+- **CLI (`wimble`)**: Pure-Zig standalone binary (`init`, `add`, `search`, `knn`, `hybrid`, `delete`, `optimize`, `stats`, `schema`, `check`, `version`).
+- **C ABI v1 (`include/wimble.h`, `libwimble`)**: Lock-free `WimbleReader`, per-thread reusable `WimbleWorkspace`, `WimblePreparedQuery`, and direct binary `WimbleFieldInput` / `const float*` vector calls (`zig build c-lib`).
+- **MCP (`tools/mcp/`)**: Zero-dependency stdio server (`npx -y wimble-mcp`) exposing local index creation, document ingestion, BM25/KNN/hybrid search, optimization, and integrity checks. See [`tools/mcp/README.md`](tools/mcp/README.md).
+
 ---
 
 ## Runnable examples
@@ -241,8 +275,11 @@ zig build test-bmo-ko -Dbmo_ko=true
 ## Building and testing
 
 ```sh
-zig build                          # Install headers and license notices
+zig build                          # Install CLI, headers, and license notices (pure Zig)
+zig build c-lib                    # Build libwimble C ABI v1 shared library
 zig build test --summary all       # Pure-Zig test suite and examples
+zig build test-embedded            # Pure-Zig embedded JSON facade tests
+zig build test-c-api               # Binary C ABI v1 tests
 zig build check-benchmarks         # Compile benchmark targets
 zig build test -Dtest-filter=bm25  # Focused test subset
 zig build test-bmo-ko -Dbmo_ko=true

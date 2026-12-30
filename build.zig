@@ -18,6 +18,11 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Run tests whose names contain any provided filter",
     ) orelse &.{};
+    const strip = b.option(
+        bool,
+        "strip",
+        "Strip debug symbols from compiled artifacts",
+    );
 
     // High-level embedded search API (`@import("wimble")`), 100% pure Zig, 0 C deps.
     const wimble_mod = b.addModule("wimble", .{
@@ -34,7 +39,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Install tokenizer plugin C ABI header and license notices.
+    // Install public C ABI headers and license notices.
+    b.installFile("include/wimble.h", "include/wimble.h");
     b.installFile("include/wimble_tokenizer_plugin.h", "include/wimble_tokenizer_plugin.h");
     b.installFile("LICENSE", "share/licenses/wimble/LICENSE");
     b.installFile("THIRD_PARTY_NOTICES.md", "share/licenses/wimble/THIRD_PARTY_NOTICES.md");
@@ -45,6 +51,78 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "share/licenses/wimble/mecab-ko-zig/third_party/licenses",
     });
+
+    // Shared pure-Zig embedded JSON facade (`src/embedded/root.zig`, outside `src/core/`).
+    const embedded_mod = b.createModule(.{
+        .root_source_file = b.path("src/embedded/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
+    });
+
+    // Lightweight pure-Zig CLI (`bin/wimble`, 0 C dependencies).
+    const cli_exe = b.addExecutable(.{
+        .name = "wimble",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "embedded", .module = embedded_mod }},
+        }),
+    });
+    b.installArtifact(cli_exe);
+
+    // Optional C ABI v1 shared library (`libwimble.{dylib,so}`) for Python/C/FFI consumers.
+    // Built via `zig build c-lib`; keeps default `zig build` 100% pure Zig with 0 C deps.
+    const c_api_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_api/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .pic = if (target.result.os.tag == .linux) true else null,
+        .imports = &.{
+            .{ .name = "wimble", .module = wimble_mod },
+            .{ .name = "embedded", .module = embedded_mod },
+        },
+    });
+    const c_lib = b.addLibrary(.{
+        .name = "wimble",
+        .linkage = .dynamic,
+        .root_module = c_api_mod,
+    });
+    const install_c_lib = b.addInstallArtifact(c_lib, .{});
+    const c_lib_step = b.step("c-lib", "Build and install libwimble C ABI v1 shared library");
+    c_lib_step.dependOn(&install_c_lib.step);
+
+    const c_api_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "wimble", .module = wimble_mod },
+                .{ .name = "embedded", .module = embedded_mod },
+            },
+        }),
+    });
+    const run_c_api_tests = b.addRunArtifact(c_api_tests);
+    b.step("test-c-api", "Run libwimble C ABI v1 tests").dependOn(&run_c_api_tests.step);
+
+    const embedded_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/embedded/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wimble", .module = wimble_mod }},
+        }),
+    });
+    const run_embedded_tests = b.addRunArtifact(embedded_tests);
+    b.step("test-embedded", "Run pure-Zig embedded JSON facade tests").dependOn(&run_embedded_tests.step);
 
     // Optional `bmo-ko` integration (lazy: never fetched or linked unless `-Dbmo_ko=true`).
     if (enable_bmo_ko) {
@@ -277,9 +355,10 @@ pub fn build(b: *std.Build) void {
     check_benchmarks.dependOn(&embedded_wiki_exe.step);
     check_benchmarks.dependOn(&korean_bridge_lib.step);
 
-    const test_step = b.step("test", "Run all Wimble unit, contract, built-in analyzer, and example tests");
+    const test_step = b.step("test", "Run all Wimble unit, contract, built-in analyzer, embedded, and example tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_kernel_tests.step);
     test_step.dependOn(&run_mecab_ko_tests.step);
+    test_step.dependOn(&run_embedded_tests.step);
     if (test_filters.len == 0) test_step.dependOn(run_all_examples);
 }

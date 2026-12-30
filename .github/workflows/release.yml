@@ -1,0 +1,253 @@
+name: Release Artifacts, PyPI Wheel & npm MCP
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: "Publish tools/mcp (wimble-mcp) to npm (skips tarball/wheel rebuild)"
+        type: boolean
+        default: false
+      publish_pypi_tag:
+        description: "Publish existing GitHub Release wheels/sdist (e.g. v0.2.2) to PyPI via OIDC (skips rebuild)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Tarball & Wheel (${{ matrix.target }})
+    if: github.event_name != 'workflow_dispatch' || (!inputs.publish_npm && inputs.publish_pypi_tag == '')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+            os: macos
+            lib_ext: dylib
+            sdist_flag: ""
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            os: linux
+            lib_ext: so
+            sdist_flag: "--sdist"
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            os: linux
+            lib_ext: so
+            sdist_flag: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install patchelf (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends patchelf
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package release archive & smoke-test CLI + installer + MCP
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)"
+          fi
+          ./scripts/package-release.sh --version "${VER}" --target "${{ matrix.target }}" --out-dir dist/archives
+          ./scripts/install.sh --from-archive "dist/archives/wimble-${VER}-${{ matrix.target }}.tar.gz" --prefix /tmp/wimble-smoke
+          /tmp/wimble-smoke/bin/wimble version
+          /tmp/wimble-smoke/bin/wimble init /tmp/wimble-smoke-idx --default
+          printf '%s\n' '{"id":"1","title":"Wimble CLI","body":"embedded pure zig search","tags":["zig"]}' | /tmp/wimble-smoke/bin/wimble add /tmp/wimble-smoke-idx -
+          /tmp/wimble-smoke/bin/wimble search /tmp/wimble-smoke-idx zig | grep -q '"total_hits":1'
+          /tmp/wimble-smoke/bin/wimble check /tmp/wimble-smoke-idx
+          WIMBLE_BIN=/tmp/wimble-smoke/bin/wimble node tools/mcp/test_e2e.mjs
+
+      - name: Build, repair, and E2E smoke-test cp311-abi3 Python wheel
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip wheel setuptools
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            python3 -m pip install delocate
+          else
+            python3 -m pip install auditwheel
+          fi
+          python3 bindings/python/build_wheel.py \
+            --lib "zig-out/lib/libwimble.${{ matrix.lib_ext }}" \
+            --out-dir dist/wheels \
+            --repair ${{ matrix.sdist_flag }}
+          python3 -m venv /tmp/wimble-wheel-venv
+          /tmp/wimble-wheel-venv/bin/python3 -m pip install dist/wheels/wimble-*.whl
+          PYTHONSAFEPATH=1 /tmp/wimble-wheel-venv/bin/python3 "${GITHUB_WORKSPACE}/bindings/python/test_e2e.py"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: archives-${{ matrix.target }}
+          path: dist/archives/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Python wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/wheels/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-assets:
+    name: Attach Release Assets & Update Homebrew Tap
+    needs: packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download archives and wheels
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt and verify release version
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          cp scripts/install.sh dist/release-assets/install.sh
+          (cd dist/release-assets && sha256sum wimble-*.tar.gz wimble-*.whl install.sh > SHA256SUMS.txt)
+          ls -lh dist/release-assets
+          cat dist/release-assets/SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "Wimble ${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" dist/release-assets/* --clobber
+
+      - name: Update Homebrew Tap formula (when HOMEBREW_TAP_TOKEN is configured)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'tiger3p/homebrew-tap' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap push."
+            exit 0
+          fi
+          VER="${GITHUB_REF_NAME#v}"
+          SHA_DARWIN_ARM64="$(awk '{print $1; exit}' "dist/release-assets/wimble-${VER}-darwin-arm64.tar.gz.sha256")"
+          SHA_LINUX_X86_64="$(awk '{print $1; exit}' "dist/release-assets/wimble-${VER}-linux-x86_64.tar.gz.sha256")"
+          SHA_LINUX_ARM64="$(awk '{print $1; exit}' "dist/release-assets/wimble-${VER}-linux-arm64.tar.gz.sha256")"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" /tmp/homebrew-tap
+          ./scripts/render-homebrew-formula.sh \
+            --version "${VER}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --darwin-arm64-sha256 "${SHA_DARWIN_ARM64}" \
+            --linux-x86_64-sha256 "${SHA_LINUX_X86_64}" \
+            --linux-arm64-sha256 "${SHA_LINUX_ARM64}" \
+            --output /tmp/homebrew-tap/Formula/wimble.rb
+          ruby -c /tmp/homebrew-tap/Formula/wimble.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Formula/wimble.rb; then
+            git add Formula/wimble.rb
+            git commit -m "wimble ${VER}"
+            git push origin HEAD
+          fi
+
+  publish-pypi:
+    name: Publish wimble to PyPI (OIDC)
+    needs: publish-assets
+    if: always() && ((startsWith(github.ref, 'refs/tags/v') && needs.publish-assets.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi_tag != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download Python wheels & sdist from build artifacts (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/pypi
+          pattern: wheels-*
+          merge-multiple: true
+
+      - name: Download Python wheels & sdist from GitHub Release (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.publish_pypi_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pypi
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "wimble-*.whl" --pattern "wimble-[0-9]*.tar.gz" --dir dist/pypi
+          rm -f dist/pypi/*-darwin-*.tar.gz dist/pypi/*-linux-*.tar.gz
+          ls -lh dist/pypi
+
+      - name: Publish wimble wheels & sdist to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi
+          skip-existing: true
+
+  publish-npm:
+    name: Publish wimble-mcp to npm
+    needs: publish-assets
+    if: always() && ((startsWith(github.ref, 'refs/tags/v') && needs.publish-assets.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_npm))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish wimble-mcp (when NPM_TOKEN is configured)
+        working-directory: tools/mcp
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN not configured; skipping npm publish."
+            exit 0
+          fi
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if npm view "wimble-mcp@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "wimble-mcp@${PKG_VER} is already published on npm; skipping."
+            exit 0
+          fi
+          npm publish --access public --provenance

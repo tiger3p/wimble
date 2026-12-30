@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wimble"
+version = "0.2.2"
+description = "In-process embedded full-text, vector (HNSW/sparse), and aggregation search engine powered by Wimble (Zig)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+keywords = ["wimble", "search", "bm25", "vector-search", "hnsw", "embedded", "full-text", "zig"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: C",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Database",
+  "Topic :: Text Processing :: Indexing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/tiger3p/wimble"
+Repository = "https://github.com/tiger3p/wimble"
+
+[tool.setuptools.packages.find]
+include = ["wimble*"]
+
+[tool.setuptools.package-data]
+wimble = ["_lib/*.dylib", "_lib/*.so", "_lib/*.so.*", "_lib/*.dll", "py.typed"]

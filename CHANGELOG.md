@@ -2,6 +2,14 @@
 
 All notable changes to Wimble are documented in this file.
 
+## [0.2.2] - 2026-12-30
+
+### Added
+- **Zero-copy binary C ABI v1 (`include/wimble.h`, `src/c_api/root.zig`, `zig build c-lib`)**: Lock-free concurrent `WimbleReader`, reusable per-thread `WimbleWorkspace` (with separate `stored_arena` so stored-field reads never invalidate hit slices), `WimblePreparedQuery`, direct binary `WimbleFieldInput`/`WimbleDocInput` ingest (including multi-threaded `addDocumentsParallel`), direct `const float*` / `const uint32_t*` dense/sparse/hybrid vector search, and exact binary aggregations (`wimble_agg_terms`, `wimble_agg_stats`). Keeps `src/core/` 100% pure Zig with zero C dependencies.
+- **Native CPython Stable ABI (`cp311-abi3`) Python package (`pip install wimble`, `bindings/python/`)**: Direct C11 extension over `include/wimble.h` with zero JSON on hot paths, zero-copy PEP 3118 buffer access (`numpy.ndarray`, `array('f')`, `memoryview`), GIL release around every query/KNN/hybrid/batch-ingest/commit/optimize call, pre-interned field-name cache, per-reader workspace freelist, and snapshot generation guards for `PreparedQuery`.
+- **Pure-Zig standalone CLI (`wimble`, `src/cli/main.zig`) and zero-dependency MCP server (`npx -y wimble-mcp`, `tools/mcp/`)**: Supports `init`, `add`, `search`, `knn`, `hybrid`, `delete`, `optimize`, `stats`, `schema`, `check`, and `version`, with lock-free read-only opening (`Index.openReadOnly`) for concurrent read commands.
+- **One-command distribution pipeline**: Prebuilt 3-platform release tarballs (`darwin-arm64`, `linux-x86_64`, `linux-arm64`), fail-closed SHA-256 `scripts/install.sh`, Homebrew formula renderer (`scripts/render-homebrew-formula.sh`, `brew install tiger3p/tap/wimble`), PyPI OIDC wheel/sdist publishing, and npm provenance publishing (`.github/workflows/release.yml`).
+
 ## [0.2.1] - 2026-12-30
 
 ### Added

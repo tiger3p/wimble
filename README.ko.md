@@ -65,9 +65,36 @@ Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레�
 
 ---
 
-## 현재 범위와 한계 (`v0.2.1`)
+## 설치
 
-아직 `0.2.1` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
+Python, CLI, MCP, C, Zig 어디서든 바로 설치해 쓸 수 있습니다.
+
+- **Python (`cp311-abi3` 네이티브 휠, 외부 의존성 0)**:
+  ```sh
+  pip install wimble
+  ```
+- **Homebrew (macOS arm64 · Linux x86_64/arm64 — CLI + `libwimble` + 헤더 + MCP)**:
+  ```sh
+  brew install tiger3p/tap/wimble
+  ```
+- **프리빌드 설치 스크립트 (SHA-256 검증)**:
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/tiger3p/wimble/main/scripts/install.sh | sh
+  ```
+- **MCP 서버 (Node.js 22+, npm 의존성 0)**:
+  ```sh
+  npx -y wimble-mcp
+  ```
+- **Zig 패키지 (Zig `0.17.1`, 순수 Zig · C 의존성 0)**:
+  ```sh
+  zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
+  ```
+
+---
+
+## 현재 범위와 한계 (`v0.2.2`)
+
+아직 `0.2.2` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
 
 - **포맷과 API 변경 가능성**: `v1.0.0` 전까지는 온디스크 세그먼트 포맷과 공개 Zig API가 바뀔 수 있습니다.
 - **단일 샤드 전용**: 복제, 합의, 라우팅, 네트워크 서버 기능은 상위 계층에 맡깁니다.
@@ -85,7 +112,7 @@ Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레�
 **Zig `0.17.1`**이 필요합니다.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.1
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
 ```
 
 `build.zig`에 모듈을 연결합니다:
@@ -168,6 +195,13 @@ const hybrid_hits = try reader.hybrid(arena, lexical, embedding, &query_vec, 3, 
 });
 ```
 
+### 4. Python, CLI, C ABI, MCP
+
+- **Python (`bindings/python/`)**: `include/wimble.h` 바이너리 C ABI v1을 직접 호출하는 `cp311-abi3` 네이티브 C 확장입니다. 핫패스에서 JSON 직렬화·파싱을 거치지 않으며, `float32`/`uint32` 버퍼 프로토콜(`numpy.ndarray`, `array('f')`, `memoryview`) 제로카피 전달, GIL 해제, 락프리 동시 `Reader`, `PreparedQuery`를 지원합니다. Apple M1(`ReleaseFast`, 10,000건, 128차원 HNSW) 실측 기준 `search_prepared(fetch_docs=False)` p50 `26.2 us`, `agg_stats` p50 `7.1 us`, 128차원 `knn` p50 `318 us`, 4스레드 병렬 처리량 `66,100 QPS`입니다. 자세한 사용법은 [`bindings/python/README.md`](bindings/python/README.md)에 있습니다.
+- **CLI (`wimble`)**: C 의존성 없는 순수 Zig 바이너리입니다(`init`, `add`, `search`, `knn`, `hybrid`, `delete`, `optimize`, `stats`, `schema`, `check`, `version`).
+- **C ABI v1 (`include/wimble.h`, `libwimble`)**: 락프리 `WimbleReader`, 스레드별 재사용 `WimbleWorkspace`, `WimblePreparedQuery`, 바이너리 `WimbleFieldInput` / `const float*` 벡터 호출을 제공합니다(`zig build c-lib`).
+- **MCP (`tools/mcp/`)**: 외부 npm 의존성 없는 stdio 서버(`npx -y wimble-mcp`)로 로컬 인덱스 생성, 문서 적재, BM25/KNN/하이브리드 검색, 최적화, 무결성 검사를 제공합니다. 자세한 내용은 [`tools/mcp/README.md`](tools/mcp/README.md)를 참고하세요.
+
 ---
 
 ## 실행 가능한 예제
@@ -241,8 +275,11 @@ zig build test-bmo-ko -Dbmo_ko=true
 ## 로컬 빌드와 테스트
 
 ```sh
-zig build                          # 헤더 및 라이선스 고지 설치
+zig build                          # CLI, 헤더, 라이선스 고지 설치 (순수 Zig)
+zig build c-lib                    # libwimble C ABI v1 공유 라이브러리 빌드
 zig build test --summary all       # 순수 Zig 전체 테스트와 예제 실행
+zig build test-embedded            # 순수 Zig 임베디드 JSON 파사드 테스트
+zig build test-c-api               # 바이너리 C ABI v1 테스트
 zig build check-benchmarks         # 벤치마크 타깃 컴파일 확인
 zig build test -Dtest-filter=bm25  # 특정 테스트만 빠르게 실행
 zig build test-bmo-ko -Dbmo_ko=true

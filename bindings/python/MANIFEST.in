@@ -1,0 +1,6 @@
+include README.md
+include pyproject.toml
+include setup.py
+include wimble/_native.c
+include wimble/_include/wimble.h
+include wimble/py.typed
