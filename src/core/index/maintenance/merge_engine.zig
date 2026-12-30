@@ -347,9 +347,9 @@ const MergeInput = struct {
     meta: *const segment_mod.SegmentMeta,
     /// Borrowed namespace; only its mappings are owned by this input.
     source_dir: directory.Directory,
-    term_map: directory.MappedFile,
-    idx_map: directory.MappedFile,
-    pos_map: directory.MappedFile,
+    term_reader: directory.BlockReader,
+    idx_reader: directory.BlockReader,
+    pos_reader: directory.BlockReader,
     term_dict: term_dict_codec.TermDictReader,
     norm_columns: [][]const u8,
     norm_file: ?[]u8,
@@ -366,6 +366,7 @@ const MergeInput = struct {
     strings_reader: ?strings_mod.Reader = null,
     columns: view_mod.Set,
     presence_map: directory.MappedFile,
+    presence_file: ?[]u8 = null,
     presence_reader: values_presence_mod.Reader,
     const RowAccess = view_mod.Access(@This());
     pub const present = RowAccess.present;
@@ -552,12 +553,21 @@ fn buildMergedSegment(w: Context, indices: []const usize, target: ?ReceiptTarget
 
     try output.writeNorms();
 
-    // Block score bounds use the just-written immutable norms, without a RAM copy.
-    var norm_map = try w.dir.mapSegmentFile(&new_id, directory.ext_fieldnorm);
+    // Block score bounds use the just-written immutable norms, without a RAM copy on plaintext.
+    var norm_map: directory.MappedFile = .{ .map = null, .ram = null, .io = w.dir.io };
     defer norm_map.destroy();
+    var norm_owned: ?[]u8 = null;
+    defer if (norm_owned) |f| w.gpa.free(f);
+    const norm_bytes: []const u8 = if (w.dir.paged_blocks and !w.dir.isRam()) blk_nm: {
+        norm_owned = try w.dir.readSegmentFileAllocExact(w.gpa, &new_id, directory.ext_fieldnorm, try norm_codec.imageBytes(w.schema.numNormFields(), new_doc_count));
+        break :blk_nm norm_owned.?;
+    } else blk_nmm: {
+        norm_map = try w.dir.mapSegmentFile(&new_id, directory.ext_fieldnorm);
+        break :blk_nmm norm_map.bytes();
+    };
     var merged_norms: std.ArrayList([]const u8) = .empty;
     defer merged_norms.deinit(w.gpa);
-    try norm_codec.parseFieldNorms(w.gpa, norm_map.bytes(), &merged_norms);
+    try norm_codec.parseFieldNorms(w.gpa, norm_bytes, &merged_norms);
 
     try output.writeValues();
 
@@ -708,7 +718,7 @@ const MergeOutput = struct {
                 for (matches) |i| {
                     const entry = curs.items[i].?;
                     const input = &self.inputs[i];
-                    var postings = try posting_codec.PostingsIterator.initMembershipWithDecodeBuffer(tmp, input.idx_map.bytes(), input.pos_map.bytes(), entry.postings_offset, def.positions, &decode_buffer);
+                    var postings = try posting_codec.PostingsIterator.initMembershipSourceWithDecodeBuffer(tmp, input.idx_reader.byteSource(), input.pos_reader.byteSource(), entry.postings_offset, def.positions, &decode_buffer);
                     if (postings.docFreq() > input.doc_map.len) return error.CorruptFile;
                     if (input.all_documents_live) {
                         live_df = std.math.add(u32, live_df, postings.docFreq()) catch return error.TooManyDocuments;
@@ -726,7 +736,7 @@ const MergeOutput = struct {
                     var total_frequency: u64 = 0;
                     for (matches) |i| {
                         const entry = curs.items[i].?;
-                        var postings = try posting_codec.PostingsIterator.initWithDecodeBuffer(tmp, self.inputs[i].idx_map.bytes(), self.inputs[i].pos_map.bytes(), entry.postings_offset, def.positions, &decode_buffer);
+                        var postings = try posting_codec.PostingsIterator.initSourceWithDecodeBuffer(tmp, self.inputs[i].idx_reader.byteSource(), self.inputs[i].pos_reader.byteSource(), entry.postings_offset, def.positions, &decode_buffer);
                         while (try postings.nextDoc()) {
                             const old = postings.doc();
                             if (old >= self.inputs[i].doc_map.len) return error.CorruptFile;
@@ -776,9 +786,9 @@ const MergeOutput = struct {
             for (self.inputs) |in| {
                 if (!in.meta.has_offsets) return error.CorruptFile;
                 var source = in.source_dir;
-                var mapping = try source.mapSegmentFile(in.meta.idSlice(), directory.ext_offsets);
-                defer mapping.destroy();
-                const reader = try offsets_mod.Reader.init(mapping.bytes());
+                var br = try source.openBlockReader(in.meta.idSlice(), directory.ext_offsets);
+                defer br.close();
+                const reader = try offsets_mod.Reader.initSource(self.allocator, br.byteSource());
                 if (reader.docs != in.meta.num_docs) return error.CorruptFile;
                 for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) ow.copyDoc(reader, @intCast(old)) catch |err| return fs.resolveError(err);
             }
@@ -1059,13 +1069,13 @@ fn removeMerged(w: Context, indices: []const usize) void {
 fn openInput(gpa: Allocator, dir: *directory.Directory, meta: *const segment_mod.SegmentMeta, schema: *const schema_mod.Schema) !MergeInput {
     const id = meta.idSlice();
 
-    var term_map = try dir.mapSegmentFile(id, directory.ext_term);
-    errdefer term_map.destroy();
-    var idx_map = try dir.mapSegmentFile(id, directory.ext_idx);
-    errdefer idx_map.destroy();
-    var pos_map = try dir.mapSegmentFile(id, directory.ext_pos);
-    errdefer pos_map.destroy();
-    var term_dict = try term_dict_codec.TermDictReader.init(gpa, term_map.bytes());
+    var term_reader = try dir.openBlockReader(id, directory.ext_term);
+    errdefer term_reader.close();
+    var idx_reader = try dir.openBlockReader(id, directory.ext_idx);
+    errdefer idx_reader.close();
+    var pos_reader = try dir.openBlockReader(id, directory.ext_pos);
+    errdefer pos_reader.close();
+    var term_dict = try term_dict_codec.TermDictReader.initSource(gpa, term_reader.byteSource());
     errdefer term_dict.deinit();
 
     var norm_columns: std.ArrayList([]const u8) = .empty;
@@ -1110,9 +1120,19 @@ fn openInput(gpa: Allocator, dir: *directory.Directory, meta: *const segment_mod
     }
     var columns = try view_mod.Set.open(gpa, dir, id, meta.num_docs, meta.column_views, schema);
     errdefer columns.deinit();
-    var presence_map = try dir.mapSegmentFile(id, directory.ext_presence);
+    var presence_map: directory.MappedFile = .{ .map = null, .ram = null, .io = dir.io };
     errdefer presence_map.destroy();
-    const presence_reader = try values_presence_mod.Reader.init(presence_map.bytes(), meta.num_docs, schema.numFields());
+    var presence_file: ?[]u8 = null;
+    errdefer if (presence_file) |f| gpa.free(f);
+    const presence_bytes: []const u8 = if (dir.paged_blocks and !dir.isRam()) blk_mp: {
+        const want = 16 + values_presence_mod.maskBytes(meta.num_docs) * @as(usize, schema.numFields());
+        presence_file = try dir.readSegmentFileAllocExact(gpa, id, directory.ext_presence, want);
+        break :blk_mp presence_file.?;
+    } else blk_mpm: {
+        presence_map = try dir.mapSegmentFile(id, directory.ext_presence);
+        break :blk_mpm presence_map.bytes();
+    };
+    const presence_reader = try values_presence_mod.Reader.init(presence_bytes, meta.num_docs, schema.numFields());
     var del: ?deletion_codec.DelBitmap = null;
     errdefer if (del) |*d| d.deinit(gpa);
     if (meta.del_gen > 0) {
@@ -1127,11 +1147,12 @@ fn openInput(gpa: Allocator, dir: *directory.Directory, meta: *const segment_mod
         .source_dir = dir.*,
         .columns = columns,
         .presence_map = presence_map,
+        .presence_file = presence_file,
         .presence_reader = presence_reader,
         .meta = meta,
-        .term_map = term_map,
-        .idx_map = idx_map,
-        .pos_map = pos_map,
+        .term_reader = term_reader,
+        .idx_reader = idx_reader,
+        .pos_reader = pos_reader,
         .term_dict = term_dict,
         .norm_columns = try norm_columns.toOwnedSlice(gpa),
         .norm_file = norm_file,
@@ -1150,6 +1171,7 @@ fn openInput(gpa: Allocator, dir: *directory.Directory, meta: *const segment_mod
 
 fn deinitInput(gpa: Allocator, in: *MergeInput) void {
     in.columns.deinit();
+    if (in.presence_file) |f| gpa.free(f);
     in.presence_map.destroy();
     in.term_dict.deinit();
     if (in.numeric_map) |*map| map.destroy();
@@ -1159,9 +1181,9 @@ fn deinitInput(gpa: Allocator, in: *MergeInput) void {
     if (in.norm_file) |f| gpa.free(f);
     gpa.free(in.norm_columns);
     if (in.column_map) |*cm| cm.destroy();
-    in.pos_map.destroy();
-    in.idx_map.destroy();
-    in.term_map.destroy();
+    in.pos_reader.close();
+    in.idx_reader.close();
+    in.term_reader.close();
 }
 
 test "automatic merge does not rewrite a large posting set to fill a small tier" {

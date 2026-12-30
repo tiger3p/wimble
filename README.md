@@ -65,7 +65,7 @@ At `4t_256m`, Wimble leads on 19/27 queries vs Tantivy (`1t_256m`: 21/27) and 25
 
 ---
 
-## Current boundaries (`v0.1.0`)
+## Current boundaries (`v0.2.0`)
 
 Wimble is still early. Please keep these boundaries in mind before adopting it:
 
@@ -84,7 +84,7 @@ Wimble is still early. Please keep these boundaries in mind before adopting it:
 Requires **Zig `0.17.1`**.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.1.0
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.0
 ```
 
 Wire the module in `build.zig`:

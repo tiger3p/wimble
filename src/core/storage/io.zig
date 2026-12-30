@@ -52,6 +52,63 @@ pub fn getU64(image: []const u8, off: usize) u64 {
     return std.mem.readInt(u64, image[off..][0..8], .little);
 }
 
+/// Borrowed positional read-only file handle for block-paged immutable segment
+/// files (e.g. encrypted storage where whole-file `mmap` would pin physical RAM).
+pub const PagedFile = struct {
+    io: std.Io,
+    file: std.Io.File,
+    size: u64,
+
+    pub inline fn readExact(self: PagedFile, offset: u64, dst: []u8) Error!void {
+        if (offset > self.size or dst.len > self.size - offset) return error.CorruptFile;
+        if (dst.len == 0) return;
+        if ((self.file.readPositionalAll(self.io, dst, offset) catch return error.CorruptFile) != dst.len) return error.CorruptFile;
+    }
+
+    pub inline fn readUpTo(self: PagedFile, offset: u64, dst: []u8) Error!usize {
+        if (offset > self.size) return error.CorruptFile;
+        const want: usize = @intCast(@min(@as(u64, dst.len), self.size - offset));
+        if (want == 0) return 0;
+        if ((self.file.readPositionalAll(self.io, dst[0..want], offset) catch return error.CorruptFile) != want) return error.CorruptFile;
+        return want;
+    }
+};
+
+/// Zero-copy slice (plaintext `mmap` / `.ram`) or block-paged file source.
+pub const ByteSource = union(enum) {
+    slice: []const u8,
+    file: PagedFile,
+
+    pub inline fn fromSlice(bytes: []const u8) ByteSource {
+        return .{ .slice = bytes };
+    }
+
+    pub inline fn len(self: ByteSource) u64 {
+        return switch (self) {
+            .slice => |s| s.len,
+            .file => |f| f.size,
+        };
+    }
+
+    pub inline fn sliceOrNull(self: ByteSource) ?[]const u8 {
+        return switch (self) {
+            .slice => |s| s,
+            .file => null,
+        };
+    }
+
+    pub inline fn readExact(self: ByteSource, offset: u64, dst: []u8) Error!void {
+        switch (self) {
+            .slice => |s| {
+                const start = std.math.cast(usize, offset) orelse return error.CorruptFile;
+                if (start > s.len or dst.len > s.len - start) return error.CorruptFile;
+                @memcpy(dst, s[start .. start + dst.len]);
+            },
+            .file => |f| try f.readExact(offset, dst),
+        }
+    }
+};
+
 pub const Sink = struct {
     ctx: *anyopaque,
     writeFn: *const fn (*anyopaque, []const u8) anyerror!void,

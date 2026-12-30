@@ -19,6 +19,8 @@ const deletion_codec = @import("deletions.zig");
 const column_codec = @import("columns.zig");
 
 pub const Error = storage_io.Error;
+pub const PagedFile = storage_io.PagedFile;
+pub const ByteSource = storage_io.ByteSource;
 
 pub const writeHeader = storage_io.writeHeader;
 pub const verifyHeader = storage_io.verifyHeader;

@@ -502,7 +502,7 @@ const UnionMergeLeaf = struct {
 
 fn unionMergeOpenLeaf(lowering: *const lowering_mod.Context, arena: Allocator, seg: *SegmentReader, field: u16, info: term_dict_codec.TermInfo, decode: []u32, leaves: *std.ArrayList(UnionMergeLeaf)) !void {
     if (leaves.items.len >= union_merge_max_leaves) return error.TooManyLeaves;
-    var iterator = posting_codec.PostingsIterator.initMembershipWithDecodeBuffer(arena, seg.idx_map.bytes(), seg.pos_map.bytes(), info.postings_offset, lowering.schema.field(field).positions, decode) catch |err|
+    var iterator = posting_codec.PostingsIterator.initMembershipSourceWithDecodeBuffer(arena, seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), info.postings_offset, lowering.schema.field(field).positions, decode) catch |err|
         return if (err == error.OutOfMemory) error.CorruptFile else err;
     if (iterator.df != info.doc_freq or iterator.df > seg.meta.num_docs) return error.CorruptFile;
     iterator.doc_limit = seg.meta.num_docs;

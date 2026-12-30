@@ -47,10 +47,11 @@ pub const SegmentBase = opaque {
         schema_owner: ?*native_schema_mod.NativeSchema = null,
 
         meta: segment_mod.SegmentMeta,
-        term_map: directory.MappedFile,
+        term_reader: directory.BlockReader,
         term_stats_map: directory.MappedFile,
+        term_stats_file: ?[]u8 = null,
         term_stats: term_stats_mod.Reader,
-        offsets_map: ?directory.MappedFile = null,
+        offsets_reader_file: ?directory.BlockReader = null,
         offsets_reader: ?offsets_mod.Reader = null,
         binary_map: ?directory.MappedFile = null,
         binary_reader: ?binary_mod.Reader = null,
@@ -58,10 +59,11 @@ pub const SegmentBase = opaque {
         strings_reader: ?strings_mod.Reader = null,
         numeric_map: ?directory.MappedFile = null,
         numeric_reader: ?numeric_mod.Reader = null,
-        idx_map: directory.MappedFile,
-        pos_map: directory.MappedFile,
+        idx_reader: directory.BlockReader,
+        pos_reader: directory.BlockReader,
         store_map: directory.MappedFile,
         presence_map: directory.MappedFile,
+        presence_file: ?[]u8 = null,
         presence_reader: presence_mod.Reader,
         norm_file: ?[]u8 = null, // 작으므로 통째로 읽는다
         column_owner: ?*column_codec.MappedOwner = null,
@@ -100,11 +102,13 @@ pub const SegmentBase = opaque {
         owned.payload.deinit();
         owned.columns.deinit();
         owned.term_dict.deinit();
-        if (owned.offsets_map) |*map| map.destroy();
+        if (owned.offsets_reader_file) |*r| r.close();
         if (owned.numeric_map) |*map| map.destroy();
         if (owned.binary_map) |*map| map.destroy();
         if (owned.strings_map) |*map| map.destroy();
+        if (owned.term_stats_file) |f| gpa.free(f);
         owned.term_stats_map.destroy();
+        if (owned.presence_file) |f| gpa.free(f);
         owned.presence_map.destroy();
         if (owned.del) |*d| d.deinit(gpa);
         if (owned.norm_file) |f| gpa.free(f);
@@ -117,9 +121,9 @@ pub const SegmentBase = opaque {
         owned.vector_backend.deinit();
         owned.docstore.deinit();
         owned.store_map.destroy();
-        owned.pos_map.destroy();
-        owned.idx_map.destroy();
-        owned.term_map.destroy();
+        owned.pos_reader.close();
+        owned.idx_reader.close();
+        owned.term_reader.close();
         owned.meta.deinit(gpa);
         if (owned.schema_owner) |schema_owner| schema_owner.release();
         owned.source_dir.close();
@@ -134,10 +138,10 @@ pub const SegmentReader = struct {
     live_image: ?*image_mod.LiveImage = null,
     ordinal: u32 = 0,
     meta: *const segment_mod.SegmentMeta,
-    term_map: *const directory.MappedFile,
+    term_reader: *const directory.BlockReader,
     term_stats_map: *const directory.MappedFile,
     term_stats: term_stats_mod.Reader,
-    offsets_map: ?*const directory.MappedFile,
+    offsets_reader_file: ?*const directory.BlockReader,
     offsets_reader: ?offsets_mod.Reader,
     binary_map: ?*const directory.MappedFile,
     binary_reader: ?binary_mod.Reader,
@@ -145,8 +149,8 @@ pub const SegmentReader = struct {
     strings_reader: ?strings_mod.Reader,
     numeric_map: ?*const directory.MappedFile,
     numeric_reader: ?numeric_mod.Reader,
-    idx_map: *const directory.MappedFile,
-    pos_map: *const directory.MappedFile,
+    idx_reader: *const directory.BlockReader,
+    pos_reader: *const directory.BlockReader,
     store_map: *const directory.MappedFile,
     presence_map: *const directory.MappedFile,
     presence_reader: presence_mod.Reader,
@@ -173,10 +177,10 @@ pub const SegmentReader = struct {
         return .{
             .base = base,
             .meta = &owned.meta,
-            .term_map = &owned.term_map,
+            .term_reader = &owned.term_reader,
             .term_stats_map = &owned.term_stats_map,
             .term_stats = owned.term_stats,
-            .offsets_map = if (owned.offsets_map) |*value| value else null,
+            .offsets_reader_file = if (owned.offsets_reader_file) |*value| value else null,
             .offsets_reader = owned.offsets_reader,
             .binary_map = if (owned.binary_map) |*value| value else null,
             .binary_reader = owned.binary_reader,
@@ -184,8 +188,8 @@ pub const SegmentReader = struct {
             .strings_reader = owned.strings_reader,
             .numeric_map = if (owned.numeric_map) |*value| value else null,
             .numeric_reader = owned.numeric_reader,
-            .idx_map = &owned.idx_map,
-            .pos_map = &owned.pos_map,
+            .idx_reader = &owned.idx_reader,
+            .pos_reader = &owned.pos_reader,
             .store_map = &owned.store_map,
             .presence_map = &owned.presence_map,
             .presence_reader = owned.presence_reader,
@@ -366,14 +370,14 @@ pub const SegmentReader = struct {
     /// Integrity checking falls back to opening files owned by nested delta
     /// views that are not exposed here.
     pub fn integrityBytes(self: *const SegmentReader, ext: []const u8) ?[]const u8 {
-        if (std.mem.eql(u8, ext, directory.ext_term)) return self.term_map.bytes();
-        if (std.mem.eql(u8, ext, directory.ext_idx)) return self.idx_map.bytes();
-        if (std.mem.eql(u8, ext, directory.ext_pos)) return self.pos_map.bytes();
+        if (std.mem.eql(u8, ext, directory.ext_term)) return self.term_reader.slice();
+        if (std.mem.eql(u8, ext, directory.ext_idx)) return self.idx_reader.slice();
+        if (std.mem.eql(u8, ext, directory.ext_pos)) return self.pos_reader.slice();
         if (std.mem.eql(u8, ext, directory.ext_store)) return if (self.store_map.bytes().len != 0) self.store_map.bytes() else null;
-        if (std.mem.eql(u8, ext, directory.ext_presence)) return self.presence_map.bytes();
-        if (std.mem.eql(u8, ext, directory.ext_term_stats)) return self.term_stats_map.bytes();
+        if (std.mem.eql(u8, ext, directory.ext_presence)) return if (self.presence_map.bytes().len != 0) self.presence_map.bytes() else self.base.data().presence_file;
+        if (std.mem.eql(u8, ext, directory.ext_term_stats)) return if (self.term_stats_map.bytes().len != 0) self.term_stats_map.bytes() else self.base.data().term_stats_file;
         if (std.mem.eql(u8, ext, directory.ext_fieldnorm)) return self.norm_file;
-        if (std.mem.eql(u8, ext, directory.ext_offsets)) return if (self.offsets_map) |map| map.bytes() else null;
+        if (std.mem.eql(u8, ext, directory.ext_offsets)) return if (self.offsets_reader_file) |r| r.slice() else null;
         if (std.mem.eql(u8, ext, directory.ext_binary)) return if (self.binary_map) |map| map.bytes() else null;
         if (std.mem.eql(u8, ext, directory.ext_strings)) return if (self.strings_map) |map| map.bytes() else null;
         if (std.mem.eql(u8, ext, directory.ext_numeric_lists)) return if (self.numeric_map) |map| map.bytes() else null;
@@ -428,15 +432,25 @@ pub const SegmentReader = struct {
         errdefer source_dir.close();
         const id = meta.idSlice();
 
-        var term_map = try dir.mapSegmentFile(id, directory.ext_term);
-        errdefer term_map.destroy();
-        var idx_map = try dir.mapSegmentFile(id, directory.ext_idx);
-        errdefer idx_map.destroy();
-        var pos_map = try dir.mapSegmentFile(id, directory.ext_pos);
-        errdefer pos_map.destroy();
-        var term_stats_map = try dir.mapSegmentFile(id, directory.ext_term_stats);
+        var term_reader = try dir.openBlockReader(id, directory.ext_term);
+        errdefer term_reader.close();
+        var idx_reader = try dir.openBlockReader(id, directory.ext_idx);
+        errdefer idx_reader.close();
+        var pos_reader = try dir.openBlockReader(id, directory.ext_pos);
+        errdefer pos_reader.close();
+        var term_stats_map: directory.MappedFile = .{ .map = null, .ram = null, .io = dir.io };
         errdefer term_stats_map.destroy();
-        const term_stats = try term_stats_mod.Reader.init(term_stats_map.bytes());
+        var term_stats_file: ?[]u8 = null;
+        errdefer if (term_stats_file) |f| gpa.free(f);
+        const term_stats_bytes: []const u8 = if (dir.paged_blocks and !dir.isRam()) blk_ts: {
+            const want = 18 + @as(usize, schema.numFields()) * 24;
+            term_stats_file = try dir.readSegmentFileAllocExact(gpa, id, directory.ext_term_stats, want);
+            break :blk_ts term_stats_file.?;
+        } else blk_tsm: {
+            term_stats_map = try dir.mapSegmentFile(id, directory.ext_term_stats);
+            break :blk_tsm term_stats_map.bytes();
+        };
+        const term_stats = try term_stats_mod.Reader.init(term_stats_bytes);
         if (term_stats.num_docs != meta.num_docs or term_stats.num_fields != schema.numFields()) return error.CorruptFile;
         for (meta.total_tokens, meta.doc_counts, 0..) |tokens, docs, fid| {
             const total = term_stats.field(@intCast(fid)).?;
@@ -468,11 +482,21 @@ pub const SegmentReader = struct {
         }
         errdefer docstore.deinit();
 
-        var presence_map = try dir.mapSegmentFile(id, directory.ext_presence);
+        var presence_map: directory.MappedFile = .{ .map = null, .ram = null, .io = dir.io };
         errdefer presence_map.destroy();
-        const presence_reader = try presence_mod.Reader.init(presence_map.bytes(), meta.num_docs, schema.numFields());
+        var presence_file: ?[]u8 = null;
+        errdefer if (presence_file) |f| gpa.free(f);
+        const presence_bytes: []const u8 = if (dir.paged_blocks and !dir.isRam()) blk_pr: {
+            const want = 16 + presence_mod.maskBytes(meta.num_docs) * @as(usize, schema.numFields());
+            presence_file = try dir.readSegmentFileAllocExact(gpa, id, directory.ext_presence, want);
+            break :blk_pr presence_file.?;
+        } else blk_prm: {
+            presence_map = try dir.mapSegmentFile(id, directory.ext_presence);
+            break :blk_prm presence_map.bytes();
+        };
+        const presence_reader = try presence_mod.Reader.init(presence_bytes, meta.num_docs, schema.numFields());
 
-        var term_dict = try term_dict_codec.TermDictReader.init(gpa, term_map.bytes());
+        var term_dict = try term_dict_codec.TermDictReader.initSource(gpa, term_reader.byteSource());
         errdefer term_dict.deinit();
 
         var norm_columns: std.ArrayList([]const u8) = .empty;
@@ -623,13 +647,13 @@ pub const SegmentReader = struct {
                 };
             }
         }
-        var offsets_map: ?directory.MappedFile = null;
-        errdefer if (offsets_map) |*map| map.destroy();
+        var offsets_reader_file: ?directory.BlockReader = null;
+        errdefer if (offsets_reader_file) |*r| r.close();
         var offsets_reader: ?offsets_mod.Reader = null;
         if (meta.has_offsets != schema.hasOffsets()) return error.CorruptFile;
         if (meta.has_offsets) {
-            offsets_map = try dir.mapSegmentFile(id, directory.ext_offsets);
-            offsets_reader = try offsets_mod.Reader.init(offsets_map.?.bytes());
+            offsets_reader_file = try dir.openBlockReader(id, directory.ext_offsets);
+            offsets_reader = try offsets_mod.Reader.initSource(gpa, offsets_reader_file.?.byteSource());
             if (offsets_reader.?.docs != meta.num_docs or offsets_reader.?.fields != schema.numFields()) return error.CorruptFile;
         }
         var vector_backend = try vector_index.Reader.open(dir, id, meta.has_vector_graph, vector_reader, schema);
@@ -674,10 +698,11 @@ pub const SegmentReader = struct {
             .source_dir = source_dir,
             .meta = meta,
             .columns = columns,
-            .term_map = term_map,
+            .term_reader = term_reader,
             .term_stats_map = term_stats_map,
+            .term_stats_file = term_stats_file,
             .term_stats = term_stats,
-            .offsets_map = offsets_map,
+            .offsets_reader_file = offsets_reader_file,
             .offsets_reader = offsets_reader,
             .binary_map = binary_map,
             .binary_reader = binary_reader,
@@ -686,9 +711,10 @@ pub const SegmentReader = struct {
             .numeric_reader = numeric_reader,
             .strings_reader = strings_reader,
             .presence_map = presence_map,
+            .presence_file = presence_file,
             .presence_reader = presence_reader,
-            .idx_map = idx_map,
-            .pos_map = pos_map,
+            .idx_reader = idx_reader,
+            .pos_reader = pos_reader,
             .store_map = store_map,
             .norm_file = norm_file,
             .column_owner = column_owner,

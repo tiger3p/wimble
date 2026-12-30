@@ -6,6 +6,7 @@
 //!   <root>/tmp/                   원자 쓰기 스테이징
 
 const formats_mod = @import("../../storage/formats.zig");
+const io_codec = @import("../../storage/io.zig");
 const checksum_mod = @import("../../storage/checksum.zig");
 
 const std = @import("std");
@@ -328,6 +329,35 @@ pub const BlockReader = struct {
             .mapped => |*m| m.bytes(),
             .file => null,
         };
+    }
+
+    pub fn byteSource(self: *const BlockReader) io_codec.ByteSource {
+        return switch (self.backing) {
+            .empty => .{ .slice = &.{} },
+            .mapped => |*m| .{ .slice = m.bytes() },
+            .file => |f| .{ .file = .{ .io = f.io, .file = f.file, .size = f.size } },
+        };
+    }
+
+    pub fn isMapped(self: *const BlockReader) bool {
+        return switch (self.backing) {
+            .mapped => |m| m.map != null,
+            else => false,
+        };
+    }
+
+    pub fn supportsPageAdvice(self: *const BlockReader) bool {
+        return switch (self.backing) {
+            .mapped => |*m| m.supportsPageAdvice(),
+            else => false,
+        };
+    }
+
+    pub fn advisePage(self: *const BlockReader, offset: u64) void {
+        switch (self.backing) {
+            .mapped => |*m| m.advisePage(offset),
+            else => {},
+        }
     }
 
     pub fn readExactAt(self: *const BlockReader, buf: []u8, offset: u64) !void {

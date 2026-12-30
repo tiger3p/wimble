@@ -138,7 +138,7 @@ pub const Context = struct {
 
     pub fn mergeTermMembership(self: *const Context, arena: Allocator, seg: *SegmentReader, field: u16, info: term_dict_codec.TermInfo, bits: []u8, decode: []u32, comptime op: CountSetOp) CompileError!u64 {
         comptime std.debug.assert(op != .both);
-        var postings = posting_codec.PostingsIterator.initMembershipWithDecodeBuffer(arena, seg.idx_map.bytes(), seg.pos_map.bytes(), info.postings_offset, self.schema.field(field).positions, decode) catch |err|
+        var postings = posting_codec.PostingsIterator.initMembershipSourceWithDecodeBuffer(arena, seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), info.postings_offset, self.schema.field(field).positions, decode) catch |err|
             return if (err == error.OutOfMemory) error.CorruptFile else err;
         if (postings.df != info.doc_freq or postings.df > seg.meta.num_docs) return error.CorruptFile;
         postings.doc_limit = seg.meta.num_docs;
@@ -567,7 +567,7 @@ pub const Context = struct {
                     if (positive) try self.scoring_terms.put(self.arena, .{ .field = field, .term = term }, {});
                     var iterator: ?posting_codec.PostingsIterator = null;
                     if (try self.lowering.preparedTermInfo(self.seg, self.statistics, field, term)) |info| {
-                        iterator = try posting_codec.PostingsIterator.init(self.arena, self.seg.idx_map.bytes(), self.seg.pos_map.bytes(), info.postings_offset, true);
+                        iterator = try posting_codec.PostingsIterator.initSource(self.arena, self.seg.idx_reader.byteSource(), self.seg.pos_reader.byteSource(), info.postings_offset, true);
                         if (iterator.?.df > self.seg.meta.num_docs) return error.CorruptFile;
                         iterator.?.doc_limit = self.seg.meta.num_docs;
                     }
@@ -747,7 +747,7 @@ pub const Context = struct {
 
     fn makeMembershipTerm(self: *const Context, arena: Allocator, seg: *SegmentReader, fid: u16, offset: u64, df: u32) CompileError!search_mod.Scorer {
         const term = try arena.create(TermScorer);
-        term.* = .{ .it = try posting_codec.PostingsIterator.initMembership(arena, seg.idx_map.bytes(), seg.pos_map.bytes(), offset, self.schema.field(fid).positions), .scoring = .{ .idf = 0, .avgdl = 1 }, .norms = &.{}, .del = if (seg.del) |*d| d else null };
+        term.* = .{ .it = try posting_codec.PostingsIterator.initMembershipSource(arena, seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), offset, self.schema.field(fid).positions), .scoring = .{ .idf = 0, .avgdl = 1 }, .norms = &.{}, .del = if (seg.del) |*d| d else null };
         if (df > seg.meta.num_docs) return error.CorruptFile;
         term.it.doc_limit = seg.meta.num_docs;
         return term.handle(df, false);
@@ -764,7 +764,7 @@ pub const Context = struct {
         norm_table: ?*const NormTable,
     ) CompileError!search_mod.Scorer {
         const def = self.schema.field(fid);
-        var it = try posting_codec.PostingsIterator.init(arena, seg.idx_map.bytes(), seg.pos_map.bytes(), info.postings_offset, def.positions);
+        var it = try posting_codec.PostingsIterator.initSource(arena, seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), info.postings_offset, def.positions);
         if (it.df > seg.meta.num_docs) return error.CorruptFile;
         it.doc_limit = seg.meta.num_docs;
         const ts = try arena.create(TermScorer);
@@ -844,7 +844,7 @@ pub const Context = struct {
             // term exists, and initialize cursors directly in their final slots.
             if (terms.len == 0) terms = try arena.alloc(PhraseScorer.Term, ph.terms.len);
             terms[ti] = .{
-                .postings = try posting_codec.PostingsIterator.init(arena, seg.idx_map.bytes(), seg.pos_map.bytes(), info.postings_offset, true),
+                .postings = try posting_codec.PostingsIterator.initSource(arena, seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), info.postings_offset, true),
                 .text = term,
                 .position = if (ph.positions.len == 0) @intCast(ti) else ph.positions[ti],
             };

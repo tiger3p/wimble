@@ -2,6 +2,14 @@
 
 All notable changes to Wimble are documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- **Block-paged `Directory.paged_blocks` support across text segments**: Extended `BlockReader` / `ByteSource` beyond `.store` to `.term` (FST term dictionary), `.idx` (inverted postings), `.pos` (positions), and `.offsets` (token offsets), plus small-file direct reads for `.tstats`, `.presence`, and `.fieldnorm` during open and merge. Plaintext disk and `.ram` directories keep zero-copy `mmap` slices with zero hot-path overhead, while custom encrypted `std.Io` backends no longer require whole-file anonymous mappings for text search, phrases, prefix/fuzzy queries, highlights, or segment merges.
+
+### Changed
+- CI runs Linux checks on every push/PR and schedules `macos-latest` on release tags and manual dispatch.
+
 ## [0.1.0] - 2026-12-29
 
 Initial public release of **Wimble** as a standalone MIT-licensed Zig package.

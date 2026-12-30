@@ -665,9 +665,9 @@ pub const IndexReader = struct {
     pub fn prefetchTerm(self: *const IndexReader, field: u16, term: []const u8) !void {
         for (self.segments) |*segment| {
             try execution_mod.charge(1);
-            if (!segment.term_map.supportsPageAdvice()) continue;
+            if (!segment.term_reader.supportsPageAdvice()) continue;
             const offset = segment.term_dict.takeLookupHint(field, term) orelse continue;
-            segment.term_map.advisePage(offset);
+            segment.term_reader.advisePage(offset);
         }
     }
 
@@ -691,8 +691,8 @@ pub const IndexReader = struct {
             const found = try segment.term_dict.findPosting(field, term);
             offset.* = if (found) |posting| posting.offset else null;
             if (found) |posting| {
-                if (segment.idx_map.supportsPageAdvice() and posting.takePageHint())
-                    segment.idx_map.advisePage(posting.offset);
+                if (segment.idx_reader.supportsPageAdvice() and posting.takePageHint())
+                    segment.idx_reader.advisePage(posting.offset);
             }
         }
         return .{ .reader = self, .clause = .{ .field = field, .term = term }, .offsets = offsets };
@@ -847,7 +847,9 @@ pub const IndexReader = struct {
         const arena = memory.allocator();
         var entries: std.ArrayList(offsets_mod.Entry) = .empty;
         if (!seg.isDeleted(address.doc_id)) {
-            var it = try (seg.offsets_reader orelse return error.CorruptFile).iterator(address.doc_id);
+            var it = (seg.offsets_reader orelse return error.CorruptFile).iteratorAlloc(arena, address.doc_id) catch |err|
+                return if (memory.limited) error.QueryTooComplex else err;
+            defer it.deinit();
             while (try it.next()) |entry| {
                 if (entry.field != field) continue;
                 if (entries.items.len == options.max_entries) return error.QueryTooComplex;
@@ -956,7 +958,8 @@ pub const IndexReader = struct {
         const text = combined.items;
         context.value_ranges = boundaries.items;
         var tokens: std.ArrayList(offsets_mod.Entry) = .empty;
-        var iterator = try (seg.offsets_reader orelse return error.CorruptFile).iterator(address.doc_id);
+        var iterator = try (seg.offsets_reader orelse return error.CorruptFile).iteratorAlloc(scratch, address.doc_id);
+        defer iterator.deinit();
         while (try iterator.next()) |entry| {
             try context.charge(1);
             if (entry.field == field) try tokens.append(scratch, entry);
@@ -2295,7 +2298,7 @@ test "decoded field cursor preserves final hits cursor replay parallel and failu
     for (reader.segments, 0..) |*segment, ordinal| {
         const location = locations.source(ordinal).?;
         try std.testing.expectEqual((try segment.term_dict.lookup(0, "alpha")).?, location.offset);
-        try std.testing.expectEqual(try posting_codec.postingsDocFreq(segment.idx_map.bytes(), location.offset), location.doc_freq);
+        try std.testing.expectEqual(try posting_codec.postingsDocFreqSource(segment.idx_reader.byteSource(), location.offset), location.doc_freq);
         try std.testing.expectEqual(location.offset, (try IndexReader.termInfo(segment, 0, "alpha")).?.postings_offset);
     }
     var counted = try reader.searchOwned(a, query, &.{}, 0, null, .{ .exact_count = true });

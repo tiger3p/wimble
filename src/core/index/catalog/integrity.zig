@@ -417,7 +417,8 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
         // cumulative positions, stream end state and configured offset gap.
         for (schema.fields.items, 0..) |def, fid| {
             if (!def.offsets or !def.stored) continue;
-            var offsets = try seg.offsets_reader.?.iterator(@intCast(doc));
+            var offsets = try seg.offsets_reader.?.iteratorAlloc(arena, @intCast(doc));
+            defer offsets.deinit();
             var position: u32 = 0;
             var byte_base: u32 = 0;
             var first = true;
@@ -486,13 +487,14 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
             while (try offsets.next()) |entry| if (entry.field == fid) return error.CorruptFile;
         }
         if (seg.offsets_reader) |offsets| {
-            var it = try offsets.iterator(@intCast(doc));
+            var it = try offsets.iteratorAlloc(arena, @intCast(doc));
+            defer it.deinit();
             while (try it.next()) |entry| {
                 if (!schema.field(entry.field).offsets or !presence.contains(seg.presence_reader.column(entry.field), @intCast(doc))) return error.CorruptFile;
                 const posting = (try seg.term_dict.lookup(entry.field, entry.term)) orelse return error.CorruptFile;
                 var local = std.heap.ArenaAllocator.init(gpa);
                 defer local.deinit();
-                var cursor = try formats.PostingsIterator.init(local.allocator(), seg.idx_map.bytes(), seg.pos_map.bytes(), posting, true);
+                var cursor = try formats.PostingsIterator.initSource(local.allocator(), seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), posting, true);
                 if (!try cursor.advance(@intCast(doc)) or cursor.doc() != doc) return error.CorruptFile;
                 const positions = try cursor.positions();
                 if (std.mem.indexOfScalar(u32, positions, entry.position) == null) return error.CorruptFile;
@@ -569,7 +571,7 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
             try previous.appendSlice(gpa, entry.term);
             num_terms += 1;
             if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
-            var postings = try formats.PostingsIterator.init(scratch.allocator(), seg.idx_map.bytes(), seg.pos_map.bytes(), entry.postings_offset, def.positions);
+            var postings = try formats.PostingsIterator.initSource(scratch.allocator(), seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), entry.postings_offset, def.positions);
             if (postings.df == 0 or postings.blocks_start != posting_end) return error.CorruptFile;
             postings.doc_limit = seg.meta.num_docs;
             var previous_doc: ?u32 = null;
@@ -589,7 +591,8 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
                 if (def.positions) {
                     const positions = try postings.positions();
                     if (def.offsets) {
-                        var offsets = try seg.offsets_reader.?.iterator(doc);
+                        var offsets = try seg.offsets_reader.?.iteratorAlloc(scratch.allocator(), doc);
+                        defer offsets.deinit();
                         var matched: usize = 0;
                         while (try offsets.next()) |token| {
                             if (token.field != fid or !std.mem.eql(u8, token.term, entry.term)) continue;
@@ -625,8 +628,8 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
         if (field_stats.terms != num_terms or field_stats.sum_doc_freq != sum_doc_freq or field_stats.sum_total_term_freq != total_tokens) return error.CorruptFile;
         if (total_tokens != seg.meta.total_tokens[fid] or doc_count != seg.meta.doc_counts[fid]) return error.CorruptFile;
     }
-    if (posting_end != seg.idx_map.bytes().len) return error.CorruptFile;
-    if (positions_end != seg.pos_map.bytes().len) return error.CorruptFile;
+    if (posting_end != seg.idx_reader.len()) return error.CorruptFile;
+    if (positions_end != seg.pos_reader.len()) return error.CorruptFile;
 }
 
 fn checkStoredBlock(bytes: []const u8, docs: u32) !void {
@@ -817,8 +820,8 @@ test "split positions retain phrase snapshots through merge and rollback" {
     var pinned = try writer.reader();
     defer pinned.deinit();
     try std.testing.expectEqual(@as(usize, 2), pinned.segments.len);
-    try std.testing.expect(pinned.segments[0].pos_map.bytes().len > 0);
-    try std.testing.expectEqual(@as(usize, 0), pinned.segments[1].pos_map.bytes().len);
+    try std.testing.expect(pinned.segments[0].pos_reader.len() > 0);
+    try std.testing.expectEqual(@as(u64, 0), pinned.segments[1].pos_reader.len());
     for (pinned.segments) |*seg| try std.testing.expect(try writer.dir.segmentFileExists(seg.meta.idSlice(), directory.ext_pos));
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -860,8 +863,8 @@ test "split positions require an empty file for inline and position-free terms" 
     {
         var reader = try reader_mod.IndexReader.open(a, io, fixture.path());
         defer reader.deinit();
-        try std.testing.expectEqual(@as(usize, 0), reader.segments[0].pos_map.bytes().len);
-        try std.testing.expect(reader.segments[0].pos_map.map == null);
+        try std.testing.expectEqual(@as(u64, 0), reader.segments[0].pos_reader.len());
+        try std.testing.expect(!reader.segments[0].pos_reader.isMapped());
     }
     try checkIndex(a, io, fixture.path());
     try writer.dir.deleteSegmentFileChecked(meta.idSlice(), directory.ext_pos);
@@ -1044,4 +1047,100 @@ test "ZS-362 checkIndex accepts stored float16 and uint8 dense, sparse, and mult
     });
     try writer.commit();
     try checkIndex(a, io, fixture.path());
+}
+
+test "ZS-491 paged_blocks serves term, postings, positions, offsets, store, merge, highlight, and integrity without mmap" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestIndex.init();
+    defer fixture.deinit();
+    var schema = schema_mod.Schema.init(a);
+    defer schema.deinit();
+    _ = try schema.addField(.{ .name = "body", .type = .text, .indexed = true, .stored = true, .positions = true, .offsets = true });
+    _ = try schema.addField(.{ .name = "tag", .type = .text, .indexed = true, .stored = true, .positions = false });
+
+    var writer = try writer_mod.IndexWriter.create(a, io, fixture.path(), &schema);
+    defer writer.deinit();
+    writer.dir.paged_blocks = true;
+
+    // Segment 1: > 128 docs so `.idx` has multi-block skip tables AND `.pos` is non-empty!
+    for (0..150) |i| {
+        const body = try std.fmt.allocPrint(a, "alpha beta gamma common term{d} search engine", .{i});
+        defer a.free(body);
+        const tag = try std.fmt.allocPrint(a, "grp{d}", .{i % 5});
+        defer a.free(tag);
+        try writer.addEncodedDocument(.{ .fields = &.{
+            .{ .field_id = 0, .value = body },
+            .{ .field_id = 1, .value = tag },
+        } });
+    }
+    try writer.commit();
+
+    // Segment 2: compact single-block postings + delete some docs from Segment 1.
+    for (150..180) |i| {
+        const body = try std.fmt.allocPrint(a, "alpha delta compact term{d} wimble", .{i});
+        defer a.free(body);
+        try writer.addEncodedDocument(.{ .fields = &.{
+            .{ .field_id = 0, .value = body },
+            .{ .field_id = 1, .value = "grp0" },
+        } });
+    }
+    try writer.commit();
+    _ = try writer.deleteTerm("body", "term10");
+    _ = try writer.deleteTerm("body", "term160");
+    try writer.commit();
+
+    // Verify open with `paged_blocks = true`: zero segment files use `mmap`!
+    {
+        var reader = try writer.reader();
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(usize, 2), reader.segments.len);
+        for (reader.segments) |*seg| {
+            try std.testing.expect(!seg.term_reader.isMapped());
+            try std.testing.expect(!seg.idx_reader.isMapped());
+            try std.testing.expect(!seg.pos_reader.isMapped());
+            try std.testing.expect(!seg.offsets_reader_file.?.isMapped());
+            try std.testing.expect(seg.store_map.map == null);
+            try std.testing.expect(seg.term_stats_map.map == null);
+            try std.testing.expect(seg.presence_map.map == null);
+        }
+
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        // Term, phrase (multi-block + compact), prefix, fuzzy, and highlight queries!
+        try std.testing.expectEqual(@as(u64, 178), try reader.count(scratch.allocator(), .{ .root = .{ .term = .{ .field = 0, .term = "alpha" } } }));
+        try std.testing.expectEqual(@as(u64, 149), try reader.count(scratch.allocator(), .{ .root = .{ .phrase = .{ .field = 0, .terms = &.{ "alpha", "beta", "gamma" } } } }));
+        try std.testing.expectEqual(@as(u64, 29), try reader.count(scratch.allocator(), .{ .root = .{ .phrase = .{ .field = 0, .terms = &.{ "alpha", "delta" } } } }));
+        try std.testing.expectEqual(@as(u64, 149), try reader.count(scratch.allocator(), .{ .root = .{ .multi_term = .{ .field = 0, .kind = .prefix, .text = "gam" } } }));
+        try std.testing.expectEqual(@as(u64, 29), try reader.count(scratch.allocator(), .{ .root = .{ .multi_term = .{ .field = 0, .kind = .fuzzy, .text = "wimbl", .max_edits = 1 } } }));
+
+        var res = try reader.searchOwned(a, .{ .root = .{ .term = .{ .field = 0, .term = "term155" } } }, &.{}, 5, null, .{});
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.page.hits.len);
+        var hl = try reader.highlight(a, .{ .root = .{ .term = .{ .field = 0, .term = "term155" } } }, .{ .segment_ord = res.page.hits[0].segment_ord, .doc_id = res.page.hits[0].doc_id }, 0, .{});
+        defer hl.deinit();
+        try std.testing.expect(hl.matched);
+        try std.testing.expect(hl.passages.len >= 1);
+    }
+
+    // Merge segments under `paged_blocks = true` and verify full integrity check!
+    try writer.optimize();
+    {
+        var reader = try writer.reader();
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(usize, 1), reader.segments.len);
+        const seg = &reader.segments[0];
+        try std.testing.expect(!seg.term_reader.isMapped());
+        try std.testing.expect(!seg.idx_reader.isMapped());
+        try std.testing.expect(!seg.pos_reader.isMapped());
+        try std.testing.expect(!seg.offsets_reader_file.?.isMapped());
+        try std.testing.expect(seg.pos_reader.len() > 0);
+        try check(a, &writer.dir, &writer.mn.segments.items[0], &schema);
+
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try std.testing.expectEqual(@as(u64, 178), try reader.count(scratch.allocator(), .{ .root = .{ .term = .{ .field = 0, .term = "alpha" } } }));
+        try std.testing.expectEqual(@as(u64, 149), try reader.count(scratch.allocator(), .{ .root = .{ .phrase = .{ .field = 0, .terms = &.{ "alpha", "beta", "gamma" } } } }));
+        try std.testing.expectEqual(@as(u64, 29), try reader.count(scratch.allocator(), .{ .root = .{ .phrase = .{ .field = 0, .terms = &.{ "alpha", "delta" } } } }));
+    }
 }

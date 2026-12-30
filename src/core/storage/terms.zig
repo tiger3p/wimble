@@ -299,6 +299,9 @@ fn readFstPacked(bytes: []const u8) u64 {
 /// current-format nodes use interleaved varints. DFS enumeration is sorted.
 pub const FstReader = struct {
     fst: []const u8,
+    paged: ?io.PagedFile = null,
+    section_off: u64 = 0,
+    fst_len: usize = 0,
     root: u64,
     num_keys: u64,
 
@@ -308,6 +311,23 @@ pub const FstReader = struct {
         if (root >= fst.len - 8) return error.CorruptFile;
         return .{
             .fst = fst,
+            .fst_len = fst.len,
+            .root = root,
+            .num_keys = num_keys,
+        };
+    }
+
+    pub fn initFromFile(pf: io.PagedFile, section_off: u64, fst_len: usize, num_keys: u64) Error!FstReader {
+        if (fst_len < 8) return error.CorruptFile;
+        var b8: [8]u8 = undefined;
+        try pf.readExact(section_off + @as(u64, fst_len - 8), &b8);
+        const root = getU64(&b8, 0);
+        if (root >= fst_len - 8) return error.CorruptFile;
+        return .{
+            .fst = &.{},
+            .paged = pf,
+            .section_off = section_off,
+            .fst_len = fst_len,
             .root = root,
             .num_keys = num_keys,
         };
@@ -323,8 +343,40 @@ pub const FstReader = struct {
     };
 
     fn node(self: *const FstReader, off: u64) Error!NodeView {
-        if (off >= self.fst.len - 8) return error.CorruptFile;
+        if (off >= self.fst_len - 8) return error.CorruptFile;
         const o: usize = @intCast(off);
+        if (self.paged) |pf| {
+            const avail = (self.fst_len - 8) - o;
+            const want: usize = @min(avail, 16);
+            var buf: [16]u8 = undefined;
+            try pf.readExact(self.section_off + off, buf[0..want]);
+            const flags = buf[0];
+            if (flags > 3) return error.CorruptFile;
+            var pos: usize = 1;
+            var nv = NodeView{ .final = false, .final_output = 0, .num_arcs = 0, .arcs_off = o + 1 };
+            if (flags & 1 != 0) {
+                nv.final = true;
+                var consumed: usize = 0;
+                nv.final_output = varint.decodeU64(buf[pos..want], &consumed) catch return error.CorruptFile;
+                pos += consumed;
+                nv.arcs_off += consumed;
+            }
+            if (pos + 2 > want) return error.CorruptFile;
+            nv.num_arcs = getU16(buf[0..want], pos);
+            if (nv.num_arcs > 256) return error.CorruptFile;
+            pos += 2;
+            nv.arcs_off += 2;
+            if (flags & 2 != 0) {
+                if (nv.num_arcs < 4 or pos + 2 > want) return error.CorruptFile;
+                nv.output_width = buf[pos];
+                nv.target_width = buf[pos + 1];
+                if (nv.output_width == 0 or nv.output_width > 8 or nv.target_width == 0 or nv.target_width > 8) return error.CorruptFile;
+                nv.arcs_off += 2;
+                const size = @as(usize, nv.num_arcs) * (1 + @as(usize, nv.output_width) + nv.target_width);
+                if (size > self.fst_len - 8 - nv.arcs_off) return error.CorruptFile;
+            }
+            return nv;
+        }
         if (self.fst[o] > 3) return error.CorruptFile;
         var nv = NodeView{ .final = false, .final_output = 0, .num_arcs = 0, .arcs_off = o + 1 };
         if (self.fst[o] & 1 != 0) {
@@ -352,7 +404,19 @@ pub const FstReader = struct {
     /// 아크 위치에서 (label, output, target, 다음 아크 위치)
     const ArcView = struct { label: u8, output: u64, target: u64, next: usize };
     fn arcAt(self: *const FstReader, off: usize) Error!ArcView {
-        if (off >= self.fst.len - 8) return error.CorruptFile;
+        if (off >= self.fst_len - 8) return error.CorruptFile;
+        if (self.paged) |pf| {
+            const avail = (self.fst_len - 8) - off;
+            const want: usize = @min(avail, 21);
+            var buf: [21]u8 = undefined;
+            try pf.readExact(self.section_off + @as(u64, off), buf[0..want]);
+            const label = buf[0];
+            var c1: usize = 0;
+            const output = varint.decodeU64(buf[1..want], &c1) catch return error.CorruptFile;
+            var c2: usize = 0;
+            const target = varint.decodeU64(buf[1 + c1 .. want], &c2) catch return error.CorruptFile;
+            return .{ .label = label, .output = output, .target = target, .next = off + 1 + c1 + c2 };
+        }
         const label = self.fst[off];
         var c1: usize = 0;
         const output = varint.decodeU64(self.fst[off + 1 .. self.fst.len - 8], &c1) catch return error.CorruptFile;
@@ -374,6 +438,54 @@ pub const FstReader = struct {
         };
     }
 
+    fn packedArcChecked(self: *const FstReader, nv: NodeView, i: usize) Error!Transition {
+        if (self.paged) |pf| {
+            const outputs = nv.arcs_off + nv.num_arcs;
+            const targets = outputs + @as(usize, nv.num_arcs) * nv.output_width;
+            const o = outputs + i * nv.output_width;
+            const t = targets + i * nv.target_width;
+            var lb: [1]u8 = undefined;
+            try pf.readExact(self.section_off + @as(u64, nv.arcs_off + i), &lb);
+            var ob: [8]u8 = undefined;
+            try pf.readExact(self.section_off + @as(u64, o), ob[0..nv.output_width]);
+            var tb: [8]u8 = undefined;
+            try pf.readExact(self.section_off + @as(u64, t), tb[0..nv.target_width]);
+            return .{
+                .label = lb[0],
+                .output = readFstPacked(ob[0..nv.output_width]),
+                .target = readFstPacked(tb[0..nv.target_width]),
+            };
+        }
+        return self.packedArc(nv, i);
+    }
+
+    fn packedLabels(self: *const FstReader, nv: NodeView, buf: *[256]u8) Error![]const u8 {
+        if (self.paged) |pf| {
+            try pf.readExact(self.section_off + @as(u64, nv.arcs_off), buf[0..nv.num_arcs]);
+            return buf[0..nv.num_arcs];
+        }
+        return self.fst[nv.arcs_off..][0..nv.num_arcs];
+    }
+
+    fn packedLabelAt(self: *const FstReader, nv: NodeView, i: usize) Error!u8 {
+        if (self.paged) |pf| {
+            var b: [1]u8 = undefined;
+            try pf.readExact(self.section_off + @as(u64, nv.arcs_off + i), &b);
+            return b[0];
+        }
+        return self.fst[nv.arcs_off + i];
+    }
+
+    fn peekByte(self: *const FstReader, off: usize) Error!u8 {
+        if (off >= self.fst_len - 8) return error.CorruptFile;
+        if (self.paged) |pf| {
+            var b: [1]u8 = undefined;
+            try pf.readExact(self.section_off + @as(u64, off), &b);
+            return b[0];
+        }
+        return self.fst[off];
+    }
+
     const PrefixPosition = struct { node_off: u64, sum: u64 };
     fn lookupFrom(self: *const FstReader, start: PrefixPosition, suffix: []const u8) Error!?u64 {
         const position = (try self.prefixFrom(start, &.{suffix})) orelse return null;
@@ -392,8 +504,10 @@ pub const FstReader = struct {
             for (key) |kb| {
                 const nv = try self.node(off);
                 if (nv.output_width != 0) {
-                    const i = std.mem.indexOfScalar(u8, self.fst[nv.arcs_off..][0..nv.num_arcs], kb) orelse return null;
-                    const a = self.packedArc(nv, i);
+                    var labels_buf: [256]u8 = undefined;
+                    const labels = try self.packedLabels(nv, &labels_buf);
+                    const i = std.mem.indexOfScalar(u8, labels, kb) orelse return null;
+                    const a = try self.packedArcChecked(nv, i);
                     if (a.target >= off) return error.CorruptFile;
                     sum = std.math.add(u64, sum, a.output) catch return error.CorruptFile;
                     off = a.target;
@@ -503,7 +617,8 @@ pub const FstReader = struct {
                 const FilterT = @typeInfo(@TypeOf(filter)).pointer.child;
                 if (comptime @hasDecl(FilterT, "nextLiveByte")) {
                     if (parent.nv.output_width != 0) {
-                        const labels = self.reader.fst[parent.nv.arcs_off .. parent.nv.arcs_off + parent.nv.num_arcs];
+                        var labels_buf: [256]u8 = undefined;
+                        const labels = try self.reader.packedLabels(parent.nv, &labels_buf);
                         var idx: usize = parent.arc_i;
                         var matched_idx: ?usize = null;
                         while (idx < labels.len) {
@@ -528,7 +643,7 @@ pub const FstReader = struct {
                         }
                         if (matched_idx) |mi| {
                             self.stack.items[ti].arc_i = @intCast(mi + 1);
-                            const arc = self.reader.packedArc(parent.nv, @intCast(mi));
+                            const arc = try self.reader.packedArcChecked(parent.nv, @intCast(mi));
                             if (arc.target >= parent.node_off) return error.CorruptFile;
                             if (!try filter.push(arc.label)) continue;
                             try self.term_buf.append(self.gpa, arc.label);
@@ -541,8 +656,7 @@ pub const FstReader = struct {
                     } else {
                         // Compact varint node (1..3 arcs): peek the first byte before decoding
                         // varints so dead subtrees (e.g. non-ASCII second chars) exit immediately.
-                        if (parent.nv.arcs_off >= self.reader.fst.len - 8) return error.CorruptFile;
-                        const peek_label = self.reader.fst[parent.nv.arcs_off];
+                        const peek_label = try self.reader.peekByte(parent.nv.arcs_off);
                         const want = filter.nextLiveByte(peek_label) orelse {
                             self.stack.items[ti].arc_i = parent.nv.num_arcs;
                             continue;
@@ -560,8 +674,8 @@ pub const FstReader = struct {
                     }
                 }
                 const a: ArcView = if (parent.nv.output_width != 0) separated: {
-                    const arc = self.reader.packedArc(parent.nv, parent.arc_i);
-                    if (parent.arc_i > 0 and arc.label <= self.reader.fst[parent.nv.arcs_off + parent.arc_i - 1]) return error.CorruptFile;
+                    const arc = try self.reader.packedArcChecked(parent.nv, parent.arc_i);
+                    if (parent.arc_i > 0 and arc.label <= (try self.reader.packedLabelAt(parent.nv, parent.arc_i - 1))) return error.CorruptFile;
                     break :separated .{ .label = arc.label, .output = arc.output, .target = arc.target, .next = parent.nv.arcs_off };
                 } else try self.reader.arcAt(parent.nv.arcs_off);
 
@@ -768,7 +882,7 @@ pub const TermDictReader = struct {
             var offset = root.arcs_off;
             var previous: ?u8 = null;
             for (routes, 0..) |*route, i| {
-                const arc: FstReader.Transition = if (root.output_width != 0) fst.packedArc(root, i) else compact: {
+                const arc: FstReader.Transition = if (root.output_width != 0) try fst.packedArcChecked(root, i) else compact: {
                     const arc = try fst.arcAt(offset);
                     offset = arc.next;
                     break :compact .{ .label = arc.label, .target = arc.target, .output = arc.output };
@@ -820,6 +934,52 @@ pub const TermDictReader = struct {
         return .{ .image = image, .sections = sections, .gpa = gpa };
     }
 
+    pub fn initSource(gpa: Allocator, src: io.ByteSource) Error!TermDictReader {
+        if (src == .slice) return init(gpa, src.slice);
+        const pf = src.file;
+        const size = std.math.cast(usize, pf.size) orelse return error.CorruptFile;
+        if (size < 16) return error.CorruptFile;
+        var hdr: [6]u8 = undefined;
+        try pf.readExact(0, &hdr);
+        _ = try verifyHeader(&hdr, magic_term);
+        var tail: [8]u8 = undefined;
+        try pf.readExact(size - 8, &tail);
+        const footer_off = std.math.cast(usize, getU64(&tail, 0)) orelse return error.CorruptFile;
+        if (footer_off < 6 or footer_off > size or size - footer_off < 10) return error.CorruptFile;
+        var ns_buf: [2]u8 = undefined;
+        try pf.readExact(footer_off, &ns_buf);
+        const num_sections = getU16(&ns_buf, 0);
+        if (footer_off + 2 + @as(usize, num_sections) * 8 + 8 != size) return error.CorruptFile;
+        if (num_sections == 0 and footer_off != 6) return error.CorruptFile;
+        const sec_offs_bytes = gpa.alloc(u8, @as(usize, num_sections) * 8) catch return error.OutOfMemory;
+        defer gpa.free(sec_offs_bytes);
+        if (sec_offs_bytes.len != 0) try pf.readExact(footer_off + 2, sec_offs_bytes);
+
+        const sections = gpa.alloc(SectionMeta, num_sections) catch return error.OutOfMemory;
+        errdefer gpa.free(sections);
+        var i: usize = 0;
+        errdefer for (sections[0..i]) |section| gpa.free(section.first.routes);
+        while (i < num_sections) : (i += 1) {
+            const sec_off = std.math.cast(usize, getU64(sec_offs_bytes, i * 8)) orelse return error.CorruptFile;
+            const sec_end: usize = if (i + 1 < num_sections)
+                (std.math.cast(usize, getU64(sec_offs_bytes, (i + 1) * 8)) orelse return error.CorruptFile)
+            else
+                footer_off;
+            if (sec_off < 6 or sec_end > footer_off or sec_off > sec_end or sec_end - sec_off < 14) return error.CorruptFile;
+            if (i == 0 and sec_off != 6) return error.CorruptFile;
+            var shdr: [14]u8 = undefined;
+            try pf.readExact(sec_off, &shdr);
+            const field_id = getU16(&shdr, 0);
+            const num_terms = getU32(&shdr, 2);
+            const fst_len = std.math.cast(usize, getU64(&shdr, 6)) orelse return error.CorruptFile;
+            if (fst_len != sec_end - sec_off - 14) return error.CorruptFile;
+            if (i > 0 and field_id <= sections[i - 1].field_id) return error.CorruptFile;
+            const fst = try FstReader.initFromFile(pf, sec_off + 14, fst_len, num_terms);
+            sections[i] = .{ .field_id = field_id, .num_terms = num_terms, .fst = fst, .first = try FirstByte.init(gpa, fst) };
+        }
+        return .{ .image = &.{}, .sections = sections, .gpa = gpa };
+    }
+
     pub fn deinit(self: *TermDictReader) void {
         for (self.sections) |section| self.gpa.free(section.first.routes);
         self.gpa.free(self.sections);
@@ -837,7 +997,7 @@ pub const TermDictReader = struct {
     /// The first mapped node this lookup will actually read. Each first byte
     /// issues at most one hint for the lifetime of this immutable dictionary.
     pub fn takeLookupHint(self: *const TermDictReader, field_id: u16, term: []const u8) ?usize {
-        if (term.len == 0) return null;
+        if (self.image.len == 0 or term.len == 0) return null;
         const sec = self.findSection(field_id) orelse return null;
         const route = sec.first.get(term[0]) orelse return null;
         const word = &sec.advised[term[0] / 64];

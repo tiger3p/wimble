@@ -61,9 +61,10 @@ pub const Writer = struct {
     /// Copy validated document bytes during live-document compaction.
     pub fn copyDoc(self: *Writer, reader: Reader, doc: u32) !void {
         if (self.finished or self.fields != reader.fields or self.offsets.items.len >= std.math.maxInt(u32)) return error.CorruptFile;
-        const data = try reader.document(doc);
+        const owned = try reader.documentOwned(self.allocator, doc);
+        defer if (owned.owned) self.allocator.free(owned.bytes);
         try self.offsets.append(self.allocator, self.sink.pos);
-        try self.bytes(data);
+        try self.bytes(owned.bytes);
     }
     pub fn finish(self: *Writer) !void {
         if (self.finished) return error.CorruptFile;
@@ -77,6 +78,14 @@ pub const Writer = struct {
 };
 pub const Iterator = struct {
     data: []const u8,
+    owned: ?struct { a: A, slice: []u8 } = null,
+
+    pub fn deinit(self: *Iterator) void {
+        if (self.owned) |o| o.a.free(o.slice);
+        self.owned = null;
+        self.data = &.{};
+    }
+
     pub fn next(self: *Iterator) !?Entry {
         if (self.data.len == 0) return null;
         if (self.data.len < 18) return error.CorruptFile;
@@ -90,6 +99,7 @@ pub const Iterator = struct {
 };
 pub const Reader = struct {
     image: []const u8,
+    paged: ?formats.PagedFile = null,
     fields: u16,
     docs: u32,
     index: usize,
@@ -113,18 +123,97 @@ pub const Reader = struct {
         }
         return self;
     }
+    pub fn initSource(gpa: A, src: formats.ByteSource) !Reader {
+        if (src == .slice) return init(src.slice);
+        const pf = src.file;
+        const size = std.math.cast(usize, pf.size) orelse return error.CorruptFile;
+        if (size < header + 16) return error.CorruptFile;
+        var hdr: [header]u8 = undefined;
+        try pf.readExact(0, &hdr);
+        _ = formats.verifyHeader(&hdr, magic) catch return error.CorruptFile;
+        if (formats.getU16(&hdr, 6) != 1) return error.CorruptFile;
+        var tail: [8]u8 = undefined;
+        try pf.readExact(size - 8, &tail);
+        const docs = formats.getU32(&tail, 0);
+        const expected_crc = formats.getU32(&tail, 4);
+        // Stream CRC32 in bounded 64 KiB chunks without mapping the file into RAM.
+        var crc = std.hash.crc.@"CRC-32/ISO-HDLC".init();
+        var chunk: [64 * 1024]u8 = undefined;
+        var pos: u64 = 0;
+        const crc_end: u64 = size - 4;
+        while (pos < crc_end) {
+            const want: usize = @intCast(@min(@as(u64, chunk.len), crc_end - pos));
+            try pf.readExact(pos, chunk[0..want]);
+            crc.update(chunk[0..want]);
+            pos += want;
+        }
+        if (crc.final() != expected_crc) return error.CorruptFile;
+        const trailing = (@as(u64, docs) + 1) * 8 + 8;
+        if (trailing > size - header) return error.CorruptFile;
+        const self = Reader{
+            .image = &.{},
+            .paged = pf,
+            .fields = formats.getU16(&hdr, 8),
+            .docs = docs,
+            .index = size - @as(usize, @intCast(trailing)),
+        };
+        if ((try self.offsetChecked(0)) != header or (try self.offsetChecked(docs)) != self.index) return error.CorruptFile;
+        for (0..docs) |d| {
+            var it = try self.iteratorAlloc(gpa, @intCast(d));
+            defer it.deinit();
+            var previous: ?Entry = null;
+            while (try it.next()) |e| {
+                if (e.field >= self.fields) return error.CorruptFile;
+                if (previous) |p| if (less({}, e, p)) return error.CorruptFile;
+                previous = e;
+            }
+        }
+        return self;
+    }
     fn offset(self: Reader, doc: usize) u64 {
         return formats.getU64(self.image, self.index + doc * 8);
     }
+    fn offsetChecked(self: Reader, doc: usize) !u64 {
+        if (self.paged) |pf| {
+            var b8: [8]u8 = undefined;
+            try pf.readExact(@as(u64, self.index) + @as(u64, doc) * 8, &b8);
+            return formats.getU64(&b8, 0);
+        }
+        return self.offset(doc);
+    }
     pub fn document(self: Reader, doc: u32) ![]const u8 {
+        if (self.paged != null) return error.CorruptFile;
         if (doc >= self.docs) return error.InvalidDocument;
         const begin = self.offset(doc);
         const end = self.offset(@as(usize, doc) + 1);
         if (begin < header or end < begin or end > self.index) return error.CorruptFile;
         return self.image[@intCast(begin)..@intCast(end)];
     }
+    pub fn documentOwned(self: Reader, allocator: A, doc: u32) !struct { bytes: []const u8, owned: bool } {
+        if (doc >= self.docs) return error.InvalidDocument;
+        if (self.paged) |pf| {
+            var b16: [16]u8 = undefined;
+            try pf.readExact(@as(u64, self.index) + @as(u64, doc) * 8, &b16);
+            const begin = formats.getU64(&b16, 0);
+            const end = formats.getU64(&b16, 8);
+            if (begin < header or end < begin or end > self.index) return error.CorruptFile;
+            const span = std.math.cast(usize, end - begin) orelse return error.CorruptFile;
+            const buf = try allocator.alloc(u8, span);
+            errdefer allocator.free(buf);
+            try pf.readExact(begin, buf);
+            return .{ .bytes = buf, .owned = true };
+        }
+        return .{ .bytes = try self.document(doc), .owned = false };
+    }
     pub fn iterator(self: Reader, doc: u32) !Iterator {
         return .{ .data = try self.document(doc) };
+    }
+    pub fn iteratorAlloc(self: Reader, allocator: A, doc: u32) !Iterator {
+        const res = try self.documentOwned(allocator, doc);
+        return .{
+            .data = res.bytes,
+            .owned = if (res.owned) .{ .a = allocator, .slice = @constCast(res.bytes) } else null,
+        };
     }
 };
 

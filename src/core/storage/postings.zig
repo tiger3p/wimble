@@ -483,6 +483,10 @@ pub const PostingsStreamWriter = struct {
 pub const PostingsIterator = struct {
     image: []const u8,
     positions_image: []const u8,
+    paged_idx: ?storage_io.PagedFile = null,
+    paged_pos: ?storage_io.PagedFile = null,
+    idx_len: usize = 0,
+    pos_len: usize = 0,
     base: usize,
     blocks_start: usize,
     header_len: usize,
@@ -504,6 +508,9 @@ pub const PostingsIterator = struct {
 
     docs_buf: []u32 = &.{},
     freqs_buf: []u32 = &.{},
+    block_raw_buf: []u8 = &.{},
+    block_raw_len: usize = 0,
+    pos_raw_buf: []u8 = &.{},
     pos_buf: std.ArrayList(u32) = .empty,
     pos_section_off: usize = 0,
     block_end: usize = 0,
@@ -524,6 +531,7 @@ pub const PostingsIterator = struct {
     shallow_block: ?usize = null,
     shallow_first: u32 = 0,
     shallow_bounds: BlockBounds = undefined,
+    loaded_bounds: BlockBounds = undefined,
 
     pub fn init(arena: Allocator, image: []const u8, positions_image: []const u8, offset: u64, has_positions: bool) Error!PostingsIterator {
         const base = std.math.cast(usize, offset) orelse return error.CorruptFile;
@@ -545,9 +553,11 @@ pub const PostingsIterator = struct {
             blocks_start = std.math.cast(usize, getU64(image, base + 8)) orelse return error.CorruptFile;
             if (blocks_start > base) return error.CorruptFile;
         }
-        var it = PostingsIterator{
+        return .{
             .image = image,
             .positions_image = positions_image,
+            .idx_len = image.len,
+            .pos_len = positions_image.len,
             .base = base,
             .blocks_start = blocks_start,
             .header_len = header_len,
@@ -559,8 +569,56 @@ pub const PostingsIterator = struct {
             .position_directory = if (separate_positions) getU64(image, base + 16) else 0,
             .arena = arena,
         };
-        _ = &it;
-        return it;
+    }
+
+    pub fn initSource(arena: Allocator, idx_src: storage_io.ByteSource, pos_src: storage_io.ByteSource, offset: u64, has_positions: bool) Error!PostingsIterator {
+        if (idx_src == .slice and pos_src == .slice) {
+            return init(arena, idx_src.slice, pos_src.slice, offset, has_positions);
+        }
+        const idx_len = std.math.cast(usize, idx_src.len()) orelse return error.CorruptFile;
+        const pos_len = std.math.cast(usize, pos_src.len()) orelse return error.CorruptFile;
+        const base = std.math.cast(usize, offset) orelse return error.CorruptFile;
+        if (base > idx_len or idx_len - base < 8) return error.CorruptFile;
+        var hdr: [24]u8 = undefined;
+        try idx_src.readExact(offset, hdr[0..8]);
+        const df = getU32(&hdr, 0);
+        const tagged_nb = getU32(&hdr, 4);
+        const compact = tagged_nb & compact_postings_flag != 0;
+        const nb = tagged_nb & ~(compact_postings_flag | has_positions_flag);
+        if ((tagged_nb & has_positions_flag != 0) != has_positions) return error.CorruptFile;
+        if (nb != (@as(u64, df) + postings_block_len - 1) / postings_block_len) return error.CorruptFile;
+        const separate_positions = has_positions and nb > 1;
+        const header_len: usize = if (compact or df == 0) 8 else if (separate_positions) 24 else 16;
+        if (idx_len - base < header_len) return error.CorruptFile;
+        var blocks_start: usize = base;
+        var pos_dir: u64 = 0;
+        if (compact) {
+            if (df == 0 or df >= postings_block_len or idx_len - base - 8 < @as(usize, df) + 1) return error.CorruptFile;
+        } else if (nb > 0) {
+            if (nb > (idx_len - base - header_len) / 20) return error.CorruptFile;
+            try idx_src.readExact(offset + 8, hdr[8..header_len]);
+            blocks_start = std.math.cast(usize, getU64(&hdr, 8)) orelse return error.CorruptFile;
+            if (blocks_start > base) return error.CorruptFile;
+            if (separate_positions) pos_dir = getU64(&hdr, 16);
+        }
+        return .{
+            .image = idx_src.sliceOrNull() orelse &.{},
+            .positions_image = pos_src.sliceOrNull() orelse &.{},
+            .paged_idx = if (idx_src == .file) idx_src.file else null,
+            .paged_pos = if (pos_src == .file) pos_src.file else null,
+            .idx_len = idx_len,
+            .pos_len = pos_len,
+            .base = base,
+            .blocks_start = blocks_start,
+            .header_len = header_len,
+            .df = df,
+            .num_blocks = nb,
+            .compact = compact,
+            .has_positions = has_positions,
+            .separate_positions = separate_positions,
+            .position_directory = pos_dir,
+            .arena = arena,
+        };
     }
 
     pub fn initMembership(arena: Allocator, image: []const u8, positions_image: []const u8, offset: u64, has_positions: bool) Error!PostingsIterator {
@@ -568,8 +626,20 @@ pub const PostingsIterator = struct {
         it.needs_frequencies = false;
         return it;
     }
+    pub fn initMembershipSource(arena: Allocator, idx_src: storage_io.ByteSource, pos_src: storage_io.ByteSource, offset: u64, has_positions: bool) Error!PostingsIterator {
+        var it = try initSource(arena, idx_src, pos_src, offset, has_positions);
+        it.needs_frequencies = false;
+        return it;
+    }
     pub fn initMembershipWithDecodeBuffer(arena: Allocator, image: []const u8, positions_image: []const u8, offset: u64, has_positions: bool, values: []u32) Error!PostingsIterator {
         var it = try initMembership(arena, image, positions_image, offset, has_positions);
+        const capacity: usize = @min(postings_block_len, it.df);
+        if (values.len < capacity) return error.OutOfMemory;
+        it.docs_buf = values[0..capacity];
+        return it;
+    }
+    pub fn initMembershipSourceWithDecodeBuffer(arena: Allocator, idx_src: storage_io.ByteSource, pos_src: storage_io.ByteSource, offset: u64, has_positions: bool, values: []u32) Error!PostingsIterator {
+        var it = try initMembershipSource(arena, idx_src, pos_src, offset, has_positions);
         const capacity: usize = @min(postings_block_len, it.df);
         if (values.len < capacity) return error.OutOfMemory;
         it.docs_buf = values[0..capacity];
@@ -581,6 +651,14 @@ pub const PostingsIterator = struct {
     /// fails here, before either compact or packed decoding can slice it.
     pub fn initWithDecodeBuffer(arena: Allocator, image: []const u8, positions_image: []const u8, offset: u64, has_positions: bool, values: []u32) Error!PostingsIterator {
         var it = try init(arena, image, positions_image, offset, has_positions);
+        const capacity: usize = @min(postings_block_len, it.df);
+        if (values.len < capacity * 2) return error.OutOfMemory;
+        it.docs_buf = values[0..capacity];
+        it.freqs_buf = values[capacity..][0..capacity];
+        return it;
+    }
+    pub fn initSourceWithDecodeBuffer(arena: Allocator, idx_src: storage_io.ByteSource, pos_src: storage_io.ByteSource, offset: u64, has_positions: bool, values: []u32) Error!PostingsIterator {
+        var it = try initSource(arena, idx_src, pos_src, offset, has_positions);
         const capacity: usize = @min(postings_block_len, it.df);
         if (values.len < capacity * 2) return error.OutOfMemory;
         it.docs_buf = values[0..capacity];
@@ -637,7 +715,7 @@ pub const PostingsIterator = struct {
         if (self.df == 0 or target >= self.doc_limit) return .exhausted;
         if (self.compact) {
             if (self.block_loaded < 0) return .unknown;
-            const entry = self.skipEntry(0, .entry);
+            const entry = try self.skipEntry(0, .entry);
             if (entry.last_doc < target) return .exhausted;
             return .{ .block = .{ .index = 0, .bounds = .{ .last_doc = entry.last_doc, .max_freq = entry.max_freq, .min_norm = entry.min_norm } } };
         }
@@ -671,7 +749,7 @@ pub const PostingsIterator = struct {
             break :selected try self.checkedSkipEntry(lo, .entry);
         };
         self.shallow_block = lo;
-        self.shallow_first = if (lo == 0) 0 else self.skipEntry(lo - 1, .entry).last_doc + 1;
+        self.shallow_first = if (lo == 0) 0 else (try self.skipEntry(lo - 1, .entry)).last_doc + 1;
         self.shallow_bounds = .{ .last_doc = entry.last_doc, .max_freq = entry.max_freq, .min_norm = entry.min_norm };
         return .{ .block = .{ .index = @intCast(lo), .bounds = self.shallow_bounds } };
     }
@@ -680,8 +758,7 @@ pub const PostingsIterator = struct {
     /// Integrity validation uses the same accessor for compact and full blocks.
     pub fn blockBounds(self: *const PostingsIterator) ?BlockBounds {
         if (self.failed or self.block_loaded < 0 or self.exhausted) return null;
-        const entry = self.skipEntry(@intCast(self.block_loaded), .entry);
-        return .{ .last_doc = entry.last_doc, .max_freq = entry.max_freq, .min_norm = entry.min_norm };
+        return self.loaded_bounds;
     }
 
     const SkipEntry = struct { last_doc: u32, max_freq: u32, min_norm: u32, off: u64 };
@@ -693,18 +770,18 @@ pub const PostingsIterator = struct {
     // neighboring fields after validation; shallow probes retain the small entry.
     fn checkedSkipEntry(self: *const PostingsIterator, bi: usize, comptime demand: SkipDemand) Error!(if (demand == .load) CheckedBlockContext else SkipEntry) {
         if (self.compact or bi >= self.num_blocks) return error.CorruptFile;
-        const entry = self.skipEntry(bi, .entry);
+        const entry = try self.skipEntry(bi, .entry);
         const available = self.base - self.blocks_start;
         if (entry.off >= available or entry.last_doc >= self.doc_limit or entry.max_freq == 0) return error.CorruptFile;
         var base_doc: ?u32 = null;
         var end = self.base;
         if (bi > 0) {
-            const previous = self.skipEntry(bi - 1, .entry);
+            const previous = try self.skipEntry(bi - 1, .entry);
             if (previous.last_doc >= entry.last_doc or previous.off >= entry.off) return error.CorruptFile;
             if (demand == .load) base_doc = previous.last_doc;
         }
         if (bi + 1 < self.num_blocks) {
-            const next = self.skipEntry(bi + 1, .entry);
+            const next = try self.skipEntry(bi + 1, .entry);
             if (next.last_doc <= entry.last_doc or next.off <= entry.off or next.off >= available) return error.CorruptFile;
             if (demand == .load) end = self.blocks_start + @as(usize, @intCast(next.off));
         }
@@ -715,12 +792,27 @@ pub const PostingsIterator = struct {
     // Directory document probes are noncompact and index-bounded by advance;
     // init owns the table extent. Only entry consumers need the other fields.
     // The selected destination still passes checkedSkipEntry before decoding.
-    fn skipEntry(self: *const PostingsIterator, bi: usize, comptime demand: RawSkipDemand) if (demand == .document) u32 else SkipEntry {
+    fn skipEntry(self: *const PostingsIterator, bi: usize, comptime demand: RawSkipDemand) Error!(if (demand == .document) u32 else SkipEntry) {
         if (demand == .entry and self.compact) {
             std.debug.assert(bi == 0 and self.block_loaded == 0 and self.block_n != 0);
             return .{ .last_doc = self.docs_buf[self.block_n - 1], .max_freq = self.compact_max_freq, .min_norm = self.compact_min_norm, .off = 8 };
         }
         const e = self.base + self.header_len + bi * 20;
+        if (self.paged_idx) |pf| {
+            if (demand == .document) {
+                var b4: [4]u8 = undefined;
+                try pf.readExact(e, &b4);
+                return getU32(&b4, 0);
+            }
+            var b20: [20]u8 = undefined;
+            try pf.readExact(e, &b20);
+            return .{
+                .last_doc = getU32(&b20, 0),
+                .max_freq = getU32(&b20, 4),
+                .min_norm = getU32(&b20, 8),
+                .off = getU64(&b20, 12),
+            };
+        }
         const last_doc = getU32(self.image, e);
         if (demand == .document) return last_doc;
         return .{
@@ -760,9 +852,25 @@ pub const PostingsIterator = struct {
         const block = try self.checkedSkipEntry(bi, .load);
         const entry = block.entry;
         self.block_limit = block.end;
-        var off: usize = self.blocks_start + @as(usize, @intCast(entry.off));
-        if (off >= self.block_limit) return error.CorruptFile;
-        const n = self.image[off];
+        const start_off: usize = self.blocks_start + @as(usize, @intCast(entry.off));
+        if (start_off >= self.block_limit) return error.CorruptFile;
+        var src_slice: []const u8 = undefined;
+        var off: usize = undefined;
+        if (self.paged_idx) |pf| {
+            const span = self.block_limit - start_off;
+            if (self.block_raw_buf.len < span) {
+                self.block_raw_buf = try self.arena.alloc(u8, span);
+                scope.* = execution_mod.borrowCurrent();
+            }
+            try pf.readExact(start_off, self.block_raw_buf[0..span]);
+            self.block_raw_len = span;
+            src_slice = self.block_raw_buf[0..span];
+            off = 0;
+        } else {
+            src_slice = self.image[0..self.block_limit];
+            off = start_off;
+        }
+        const n = src_slice[off];
         if (n == 0 or n != @min(postings_block_len, self.df - @as(usize, bi) * postings_block_len)) return error.CorruptFile;
         off += 1;
         if (self.docs_buf.len == 0) {
@@ -779,25 +887,43 @@ pub const PostingsIterator = struct {
         self.block_n = n;
         self.block_loaded = @intCast(bi);
         // 문서 갭 → 절대 문서 id
-        off = try posting_values.readDocuments(self.image[0..self.block_limit], off, n, self.docs_buf[0..n], block.base_doc);
+        off = try posting_values.readDocuments(src_slice, off, n, self.docs_buf[0..n], block.base_doc);
         // 빈도
         if (self.needs_frequencies) {
-            off = try posting_values.readFrequencies(self.image[0..self.block_limit], off, n, self.freqs_buf[0..n], entry.max_freq);
-        } else off = try posting_values.validateFrequencies(self.image[0..self.block_limit], off, n, entry.max_freq);
+            off = try posting_values.readFrequencies(src_slice, off, n, self.freqs_buf[0..n], entry.max_freq);
+        } else off = try posting_values.validateFrequencies(src_slice, off, n, entry.max_freq);
         if (self.docs_buf[n - 1] != entry.last_doc) return error.CorruptFile;
         if (block.base_doc) |previous| if (self.docs_buf[0] <= previous) return error.CorruptFile;
 
-        self.block_end = off;
-        if ((!self.has_positions or self.separate_positions) and bi + 1 < self.num_blocks and off != self.block_limit) return error.CorruptFile;
-        // 위치 섹션의 시작만 기록 — 디코드는 positions() 호출 시 지연 수행.
-        // Position-free consumers do not decode the bounded position stream.
-        self.pos_section_off = off;
+        self.loaded_bounds = .{ .last_doc = entry.last_doc, .max_freq = entry.max_freq, .min_norm = entry.min_norm };
+        if (self.paged_idx != null) {
+            self.block_end = start_off + off;
+            if ((!self.has_positions or self.separate_positions) and bi + 1 < self.num_blocks and self.block_end != self.block_limit) return error.CorruptFile;
+            self.pos_section_off = off;
+        } else {
+            self.block_end = off;
+            if ((!self.has_positions or self.separate_positions) and bi + 1 < self.num_blocks and off != self.block_limit) return error.CorruptFile;
+            // 위치 섹션의 시작만 기록 — 디코드는 positions() 호출 시 지연 수행.
+            // Position-free consumers do not decode the bounded position stream.
+            self.pos_section_off = off;
+        }
         self.pos_loaded_block = -1;
     }
 
     fn loadCompactBlock(self: *PostingsIterator) Error!void {
         const n: usize = self.df;
-        var cursor = varint.Cursor.init(self.image[self.base + 8 ..]);
+        const compact_slice: []const u8 = if (self.paged_idx) |pf| blk_cp: {
+            // Compact list holds at most 127 docs: max 5B norm + 127 * (10B + 5B) = 1910B.
+            const avail = self.idx_len - (self.base + 8);
+            const want: usize = @min(avail, 2048);
+            if (self.block_raw_buf.len < want) {
+                self.block_raw_buf = try self.arena.alloc(u8, want);
+            }
+            try pf.readExact(self.base + 8, self.block_raw_buf[0..want]);
+            self.block_raw_len = want;
+            break :blk_cp self.block_raw_buf[0..want];
+        } else self.image[self.base + 8 ..];
+        var cursor = varint.Cursor.init(compact_slice);
         const min_norm = cursor.readU32() catch return error.CorruptFile;
         if (self.docs_buf.len == 0) {
             const values = try self.arena.alloc(u32, n * (if (self.needs_frequencies) @as(usize, 2) else 1));
@@ -824,9 +950,10 @@ pub const PostingsIterator = struct {
         }
         self.compact_min_norm = min_norm;
         self.compact_max_freq = max_freq;
+        self.loaded_bounds = .{ .last_doc = self.docs_buf[n - 1], .max_freq = max_freq, .min_norm = min_norm };
         self.block_n = n;
         self.block_end = self.base + 8 + cursor.pos;
-        self.block_limit = self.image.len;
+        self.block_limit = self.idx_len;
         self.pos_section_off = self.block_end;
         self.pos_loaded_block = -1;
         self.block_loaded = 0;
@@ -835,21 +962,66 @@ pub const PostingsIterator = struct {
     /// Cold framing is consumed only by positions(). The directory extent and
     /// endpoints are checked once for the immutable term; each block span is
     /// checked once when its existing decoder is reset. No payload is copied.
-    fn positionBytes(self: *PostingsIterator, scope: ?*execution_mod.Scope) (Error || execution_mod.Error)![]const u8 {
+    fn positionBytes(self: *PostingsIterator, scope: *?*execution_mod.Scope, total_positions: usize) (Error || execution_mod.Error)![]const u8 {
         if (!self.separate_positions) {
+            if (self.paged_idx) |pf| {
+                if (!self.compact) {
+                    if (self.pos_section_off > self.block_raw_len) return error.CorruptFile;
+                    return self.block_raw_buf[self.pos_section_off..self.block_raw_len];
+                }
+                if (self.pos_section_off > self.idx_len) return error.CorruptFile;
+                const avail = self.idx_len - self.pos_section_off;
+                // Position stream encodes at most 5B/pos + 64B framing overhead.
+                const max_pos_bytes = std.math.add(usize, 64, std.math.mul(usize, total_positions, 5) catch avail) catch avail;
+                const want: usize = @min(avail, max_pos_bytes);
+                if (self.pos_raw_buf.len < want) {
+                    self.pos_raw_buf = try self.arena.alloc(u8, want);
+                    scope.* = execution_mod.borrowCurrent();
+                }
+                try pf.readExact(self.pos_section_off, self.pos_raw_buf[0..want]);
+                return self.pos_raw_buf[0..want];
+            }
             if (self.pos_section_off > self.block_limit) return error.CorruptFile;
             return self.image[self.pos_section_off..self.block_limit];
         }
         const directory = std.math.cast(usize, self.position_directory) orelse return error.CorruptFile;
+        if (self.paged_pos) |pf| {
+            if (self.positions_end == 0) {
+                try execution_mod.chargeScope(scope.*, 1);
+                if (directory > self.pos_len or @as(u64, self.num_blocks) + 1 > (self.pos_len - directory) / 8) return error.CorruptFile;
+                var b8: [8]u8 = undefined;
+                try pf.readExact(directory, &b8);
+                const first = getU64(&b8, 0);
+                try pf.readExact(directory + @as(u64, self.num_blocks) * 8, &b8);
+                const sentinel = getU64(&b8, 0);
+                if (first >= directory or sentinel != directory) return error.CorruptFile;
+                self.positions_start = @intCast(first);
+                self.positions_end = directory + (@as(usize, self.num_blocks) + 1) * 8;
+            }
+            try execution_mod.chargeScope(scope.*, 1);
+            const at = directory + @as(usize, @intCast(self.block_loaded)) * 8;
+            var b16: [16]u8 = undefined;
+            try pf.readExact(at, &b16);
+            const begin = getU64(&b16, 0);
+            const end = getU64(&b16, 8);
+            if (begin < self.positions_start or begin >= end or end > directory) return error.CorruptFile;
+            const span: usize = @intCast(end - begin);
+            if (self.pos_raw_buf.len < span) {
+                self.pos_raw_buf = try self.arena.alloc(u8, span);
+                scope.* = execution_mod.borrowCurrent();
+            }
+            try pf.readExact(begin, self.pos_raw_buf[0..span]);
+            return self.pos_raw_buf[0..span];
+        }
         if (self.positions_end == 0) {
-            try execution_mod.chargeScope(scope, 1);
+            try execution_mod.chargeScope(scope.*, 1);
             if (directory > self.positions_image.len or @as(u64, self.num_blocks) + 1 > (self.positions_image.len - directory) / 8) return error.CorruptFile;
             const first = getU64(self.positions_image, directory);
             if (first >= directory or getU64(self.positions_image, directory + @as(usize, self.num_blocks) * 8) != directory) return error.CorruptFile;
             self.positions_start = @intCast(first);
             self.positions_end = directory + (@as(usize, self.num_blocks) + 1) * 8;
         }
-        try execution_mod.chargeScope(scope, 1);
+        try execution_mod.chargeScope(scope.*, 1);
         const at = directory + @as(usize, @intCast(self.block_loaded)) * 8;
         const begin = getU64(self.positions_image, at);
         const end = getU64(self.positions_image, at + 8);
@@ -886,7 +1058,7 @@ pub const PostingsIterator = struct {
         const suffix = try sumPostingFrequencies(self.freqs_buf[self.block_i..self.block_n]);
         const total = std.math.add(usize, prefix, suffix) catch return error.CorruptFile;
         try execution.chargeScope(scope.*, self.block_n + total / 128 + (if (total < 128) total else 0));
-        const bytes = try self.positionBytes(scope.*);
+        const bytes = try self.positionBytes(scope, total);
         if (self.position_stream == null) {
             self.position_stream = try self.arena.create(Reader);
             scope.* = execution.borrowCurrent();
@@ -896,7 +1068,11 @@ pub const PostingsIterator = struct {
         if (self.separate_positions) {
             if (state.encoded_len != bytes.len) return error.CorruptFile;
         } else {
-            self.block_end = self.pos_section_off + state.encoded_len;
+            if (self.paged_idx != null and !self.compact) {
+                self.block_end = self.block_end + state.encoded_len;
+            } else {
+                self.block_end = self.pos_section_off + state.encoded_len;
+            }
             if (@as(u32, @intCast(self.block_loaded)) + 1 < self.num_blocks and self.block_end != self.block_limit) return error.CorruptFile;
         }
         self.pos_loaded_block = self.block_loaded;
@@ -1156,10 +1332,10 @@ pub const PostingsIterator = struct {
         }
         // Probe the next physical block before searching the directory. The
         // selected destination still goes through loadBlock's checks below.
-        if (lo < hi and self.skipEntry(lo, .document) >= target) hi = lo;
+        if (lo < hi and (try self.skipEntry(lo, .document)) >= target) hi = lo;
         while (lo < hi) {
             const mid = (lo + hi) / 2;
-            if (self.skipEntry(mid, .document) < target) lo = mid + 1 else hi = mid;
+            if ((try self.skipEntry(mid, .document)) < target) lo = mid + 1 else hi = mid;
         }
         if (lo >= self.num_blocks) {
             self.exhausted = true;
@@ -1223,13 +1399,27 @@ pub fn postingsDocFreq(image: []const u8, offset: u64) Error!u32 {
     return it.docFreq();
 }
 
+pub fn postingsDocFreqSource(idx_src: storage_io.ByteSource, offset: u64) Error!u32 {
+    if (idx_src == .slice) return postingsDocFreq(idx_src.slice, offset);
+    var hdr: [8]u8 = undefined;
+    try idx_src.readExact(offset, &hdr);
+    const it = try PostingsIterator.initSource(std.heap.page_allocator, idx_src, .{ .slice = &.{} }, offset, getU32(&hdr, 4) & has_positions_flag != 0);
+    return it.docFreq();
+}
+
 /// Optional model providers are the only normal consumer of total term
 /// frequency. Decode that requested posting list instead of retaining one
 /// duplicate record for every term in every opened segment.
 pub fn postingsTotalTermFreq(image: []const u8, positions_image: []const u8, offset: u64, has_positions: bool) (Error || execution_mod.Error)!u64 {
+    return postingsTotalTermFreqSource(.{ .slice = image }, .{ .slice = positions_image }, offset, has_positions);
+}
+
+pub fn postingsTotalTermFreqSource(idx_src: storage_io.ByteSource, pos_src: storage_io.ByteSource, offset: u64, has_positions: bool) (Error || execution_mod.Error)!u64 {
     var storage: [postings_block_len * 2 * @sizeOf(u32) + @alignOf(u32)]u8 align(@alignOf(u32)) = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
-    var postings = try PostingsIterator.init(fixed.allocator(), image, positions_image, offset, has_positions);
+    var arena = std.heap.ArenaAllocator.init(if (idx_src == .slice) fixed.allocator() else std.heap.page_allocator);
+    defer if (idx_src != .slice) arena.deinit();
+    var postings = try PostingsIterator.initSource(if (idx_src == .slice) fixed.allocator() else arena.allocator(), idx_src, pos_src, offset, has_positions);
     var total: u64 = 0;
     while (try postings.nextDoc()) total = std.math.add(u64, total, postings.freq()) catch return error.CorruptFile;
     return total;

@@ -1106,13 +1106,16 @@ pub const IndexWriter = struct {
         const snapshot = &self.pending_deletes.cached_reader.?;
         var deleted: usize = 0;
         var decode_buf: [posting_codec.postings_block_len]u32 = undefined;
+        var delete_scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer delete_scratch.deinit();
         for (snapshot.segments) |*seg| {
             try execution_mod.charge(1);
             const postings_offset = (try seg.term_dict.lookup(fid, term)) orelse continue;
-            var it = try posting_codec.PostingsIterator.initMembershipWithDecodeBuffer(
-                self.gpa,
-                seg.idx_map.bytes(),
-                seg.pos_map.bytes(),
+            _ = delete_scratch.reset(.retain_capacity);
+            var it = try posting_codec.PostingsIterator.initMembershipSourceWithDecodeBuffer(
+                delete_scratch.allocator(),
+                seg.idx_reader.byteSource(),
+                seg.pos_reader.byteSource(),
                 postings_offset,
                 fdef.positions,
                 &decode_buf,

@@ -57,13 +57,13 @@ pub fn betterOption(a: Option, b: Option) bool {
 }
 
 fn liveDocFreq(arena: A, seg: *const segment_reader_mod.SegmentReader, postings_offset: u64, has_positions: bool) !u64 {
-    const df = try posting_codec.postingsDocFreq(seg.idx_map.bytes(), postings_offset);
+    const df = try posting_codec.postingsDocFreqSource(seg.idx_reader.byteSource(), postings_offset);
     if (df == 0 or df > seg.meta.num_docs) return error.CorruptFile;
     const has_deletions = if (seg.del) |d| d.deleted_count != 0 else false;
     if (!has_deletions) {
         return df;
     }
-    var it = try posting_codec.PostingsIterator.init(arena, seg.idx_map.bytes(), seg.pos_map.bytes(), postings_offset, has_positions);
+    var it = try posting_codec.PostingsIterator.initSource(arena, seg.idx_reader.byteSource(), seg.pos_reader.byteSource(), postings_offset, has_positions);
     it.doc_limit = seg.meta.num_docs;
     var live: u64 = 0;
     while (try it.nextDocs()) |docs| {

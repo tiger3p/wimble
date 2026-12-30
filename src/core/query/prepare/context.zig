@@ -78,7 +78,7 @@ pub fn termInfo(seg: *SegmentReader, fid: u16, term: []const u8) CompileError!?t
 }
 fn termInfoAt(seg: *SegmentReader, found: ?u64) CompileError!?term_dict_codec.TermInfo {
     const offset = found orelse return null;
-    return .{ .postings_offset = offset, .doc_freq = try posting_codec.postingsDocFreq(seg.idx_map.bytes(), offset) };
+    return .{ .postings_offset = offset, .doc_freq = try posting_codec.postingsDocFreqSource(seg.idx_reader.byteSource(), offset) };
 }
 
 pub const FieldScope = struct {
@@ -225,7 +225,7 @@ pub const Context = struct {
                         while (ni < names.len and std.mem.lessThan(u8, names[ni], entry.term)) : (ni += 1) {}
                         if (ni >= names.len) break;
                         if (std.mem.eql(u8, names[ni], entry.term)) {
-                            const df = try posting_codec.postingsDocFreq(segment.idx_map.bytes(), entry.postings_offset);
+                            const df = try posting_codec.postingsDocFreqSource(segment.idx_reader.byteSource(), entry.postings_offset);
                             if (df == 0 or df > segment.meta.doc_counts[query.field]) return error.CorruptFile;
                             const source = term_selection_mod.Source{ .segment = ordinal, .offset = entry.postings_offset, .doc_freq = df };
                             const candidate = selected[ni];
@@ -351,9 +351,9 @@ pub const Context = struct {
                     if (first_source == null) first_source = location else try more_sources.append(arena, location);
                 }
                 if (ttf) |*total| {
-                    const local_ttf = try posting_codec.postingsTotalTermFreq(
-                        seg.idx_map.bytes(),
-                        seg.pos_map.bytes(),
+                    const local_ttf = try posting_codec.postingsTotalTermFreqSource(
+                        seg.idx_reader.byteSource(),
+                        seg.pos_reader.byteSource(),
                         offset,
                         self.schema.field(fid).positions,
                     );
@@ -523,7 +523,7 @@ pub const Context = struct {
                     while (try it.nextFiltered(&scoped)) |entry| {
                         const boost = matcher.boost();
                         if (q.rewrite == .scoring_boolean and (!std.math.isFinite(boost) or boost < 0)) return error.InvalidQuery;
-                        const df = try posting_codec.postingsDocFreq(seg.idx_map.bytes(), entry.postings_offset);
+                        const df = try posting_codec.postingsDocFreqSource(seg.idx_reader.byteSource(), entry.postings_offset);
                         if (df == 0 or df > seg.meta.doc_counts[q.field]) return error.CorruptFile;
                         try selection.offerSource(entry.term, boost, df, if (q.rewrite == .constant_score)
                             .{ .segment = segment_ord, .offset = entry.postings_offset, .doc_freq = df }
@@ -582,7 +582,7 @@ pub const Context = struct {
                         const work = 1 + weighted.term.len;
                         try budget.addWork(work);
                         if (try seg.term_dict.lookup(group.field, weighted.term)) |offset| {
-                            const local_df = try posting_codec.postingsDocFreq(seg.idx_map.bytes(), offset);
+                            const local_df = try posting_codec.postingsDocFreqSource(seg.idx_reader.byteSource(), offset);
                             if (local_df == 0 or local_df > seg.meta.num_docs) return error.CorruptFile;
                             term_df += local_df;
                         }
