@@ -5,3 +5,6 @@ zig-pkg/
 examples/**/.zig-cache/
 examples/**/zig-out/
 examples/**/zig-pkg/
+__pycache__/
+*.pyc
+dist/
