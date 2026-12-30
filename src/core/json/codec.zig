@@ -3,6 +3,7 @@
 const std = @import("std");
 const options_mod = @import("options.zig");
 const execution = @import("../runtime/execution.zig");
+const byte_io = @import("../storage/io.zig");
 
 /// Each image owns search events and either inline source or a reference to its
 /// original stored JSON value. The snapshot resolves stored references.
@@ -244,6 +245,184 @@ fn EventsFor(comptime checked: bool) type {
         }
     };
 }
+fn visitPagedEventsLarge(
+    src: byte_io.ByteSource,
+    base_off: u64,
+    end: usize,
+    initial_left: u32,
+    options: options_mod.Options,
+    visitor: anytype,
+) !void {
+    const has_visitor = @TypeOf(visitor) != void;
+    var path_buf: [16 * 1024]u8 = undefined;
+    var paths: [129]struct { off: u64, len: u32 } = undefined;
+    var segments: [129]u8 = undefined;
+    var depth: usize = 0;
+    var nodes: usize = 0;
+    var left = initial_left;
+    var started = false;
+    var ended = false;
+    var pos: usize = header_len;
+    while (pos < end) {
+        const scope = execution.borrowCurrent();
+        try execution.chargeScope(scope, 1);
+        if (ended) return error.CorruptFile;
+        var tag_b: [1]u8 = undefined;
+        try src.readExact(base_off + pos, &tag_b);
+        pos += 1;
+        switch (tag_b[0]) {
+            @backingInt(Tag.object) => {
+                const root = !started;
+                if (end - pos < 4) return error.CorruptFile;
+                const key_len: usize = try src.readU32(base_off + pos);
+                pos += 4;
+                if (key_len > end - pos or key_len > path_buf.len or (key_len == 0) != root) return error.CorruptFile;
+                const key_off = base_off + pos;
+                try src.readExact(key_off, path_buf[0..key_len]);
+                pos += key_len;
+                var seg_count: usize = 0;
+                var at: usize = 0;
+                if (!root) {
+                    if (depth == 0) return error.CorruptFile;
+                    const parent = paths[depth - 1];
+                    if (key_len <= parent.len) return error.CorruptFile;
+                    if ((try src.compareRange(parent.off, parent.len, path_buf[0..parent.len])) != .eq) return error.CorruptFile;
+                    at = parent.len;
+                    seg_count = segments[depth - 1];
+                }
+                while (at < key_len) {
+                    if (key_len - at < 4) return error.CorruptFile;
+                    const n = std.mem.readInt(u32, path_buf[at..][0..4], .little);
+                    at += 4;
+                    if (n > key_len - at or !std.unicode.utf8ValidateSlice(path_buf[at..][0..n])) return error.CorruptFile;
+                    at += n;
+                    seg_count += 1;
+                    if (seg_count > 128) return error.CorruptFile;
+                }
+                try execution.chargeScope(scope, key_len);
+                nodes += 1;
+                if (nodes > options.max_nodes or depth >= options.max_depth or depth == paths.len) return error.CorruptFile;
+                paths[depth] = .{ .off = key_off, .len = @intCast(key_len) };
+                segments[depth] = @intCast(seg_count);
+                depth += 1;
+                started = true;
+            },
+            @backingInt(Tag.end) => {
+                if (depth == 0) return error.CorruptFile;
+                depth -= 1;
+                ended = depth == 0;
+            },
+            @backingInt(Tag.leaf) => {
+                if (left == 0) return error.CorruptFile;
+                nodes += 1;
+                if (nodes > options.max_nodes) return error.CorruptFile;
+                if (end - pos < 4) return error.CorruptFile;
+                const key_len: usize = try src.readU32(base_off + pos);
+                pos += 4;
+                if (key_len == 0 or key_len > end - pos or key_len > path_buf.len or depth == 0) return error.CorruptFile;
+                try src.readExact(base_off + pos, path_buf[0..key_len]);
+                pos += key_len;
+                const parent = paths[depth - 1];
+                if (key_len <= parent.len) return error.CorruptFile;
+                if ((try src.compareRange(parent.off, parent.len, path_buf[0..parent.len])) != .eq) return error.CorruptFile;
+                var at: usize = parent.len;
+                var seg_count: usize = segments[depth - 1];
+                while (at < key_len) {
+                    if (key_len - at < 4) return error.CorruptFile;
+                    const n = std.mem.readInt(u32, path_buf[at..][0..4], .little);
+                    at += 4;
+                    if (n > key_len - at or !std.unicode.utf8ValidateSlice(path_buf[at..][0..n])) return error.CorruptFile;
+                    at += n;
+                    seg_count += 1;
+                    if (seg_count > 128) return error.CorruptFile;
+                }
+                try execution.chargeScope(scope, key_len);
+                if (end - pos < 5) return error.CorruptFile;
+                var kd: [5]u8 = undefined;
+                try src.readExact(base_off + pos, &kd);
+                pos += 5;
+                const kind = kd[0];
+                const data_len: usize = std.mem.readInt(u32, kd[1..5], .little);
+                if (data_len > end - pos) return error.CorruptFile;
+                const data_off = base_off + pos;
+                pos += data_len;
+                if (kind == 4) {
+                    if (!try src.validateUtf8Range(data_off, data_len)) return error.CorruptFile;
+                    try execution.chargeScope(scope, data_len);
+                    if (has_visitor) try visitor.visitStringRange(path_buf[0..key_len], src, data_off, data_len);
+                } else {
+                    if (data_len > 8) return error.CorruptFile;
+                    var small: [8]u8 = undefined;
+                    try src.readExact(data_off, small[0..data_len]);
+                    const val = try decodeLeafValue(true, true, kind, small[0..data_len]);
+                    try execution.chargeScope(scope, data_len);
+                    if (has_visitor) try visitor.visitValue(path_buf[0..key_len], val);
+                }
+                left -= 1;
+            },
+            else => return error.CorruptFile,
+        }
+    }
+    if (!ended or depth != 0 or left != 0) return error.CorruptFile;
+}
+
+/// Stream-validate (and optionally visit leaves of) a ZJS3 row directly over a
+/// ByteSource with zero heap allocations regardless of row length.
+pub fn visitSourceEvents(
+    src: byte_io.ByteSource,
+    offset: u64,
+    len: u64,
+    options: options_mod.Options,
+    require_source: bool,
+    visitor: anytype,
+) !void {
+    const has_visitor = @TypeOf(visitor) != void;
+    if (src.sliceOrNull()) |img| {
+        const start = std.math.cast(usize, offset) orelse return error.CorruptFile;
+        const n = std.math.cast(usize, len) orelse return error.CorruptFile;
+        if (start > img.len or n > img.len - start) return error.CorruptFile;
+        const bytes = img[start .. start + n];
+        const raw_source = try source(bytes, options);
+        if (require_source and raw_source == null) return error.CorruptFile;
+        var it = try Iterator.init(bytes, options);
+        while (try it.next()) |entry| {
+            if (has_visitor) try visitor.visitValue(entry.path, entry.value);
+        }
+        return;
+    }
+    if (len < header_len) return error.CorruptFile;
+    var hdr: [header_len]u8 = undefined;
+    try src.readExact(offset, &hdr);
+    if (!std.mem.eql(u8, hdr[0..4], "ZJS3")) return error.CorruptFile;
+    const left = std.mem.readInt(u32, hdr[4..8], .little);
+    const end = std.mem.readInt(u32, hdr[8..12], .little);
+    const src_len = std.mem.readInt(u32, hdr[12..16], .little);
+    if (end < header_len or end > len or end - 8 > options.max_bytes or left > options.max_values) return error.CorruptFile;
+    if (src_len != len - end or (src_len != 0 and src_len < 2) or src_len > options.max_bytes) return error.CorruptFile;
+    if (require_source and src_len == 0) return error.CorruptFile;
+    if (end <= 2048) {
+        var fast: [2048]u8 = undefined;
+        @memcpy(fast[0..header_len], &hdr);
+        if (end > header_len) try src.readExact(offset + header_len, fast[header_len..end]);
+        var ev = Events{ .bytes = fast[0..end], .left = left, .options = options };
+        while (try ev.next()) |event| {
+            if (has_visitor) if (event == .leaf) try visitor.visitValue(event.leaf.path, event.leaf.value);
+        }
+        return;
+    }
+    return @call(.never_inline, visitPagedEventsLarge, .{ src, offset, @as(usize, @intCast(end)), left, options, visitor });
+}
+
+pub fn validateSourceEvents(
+    src: byte_io.ByteSource,
+    offset: u64,
+    len: u64,
+    options: options_mod.Options,
+    require_source: bool,
+) !void {
+    return visitSourceEvents(src, offset, len, options, require_source, {});
+}
+
 fn LeavesFor(comptime EventsType: type) type {
     return struct {
         const Self = @This();

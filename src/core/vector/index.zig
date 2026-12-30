@@ -27,7 +27,7 @@ pub fn needsIndex(schema: *const Schema) bool {
 /// Both segment creation and vector-base replacement use this owner.
 pub const PayloadFields = struct {
     allocator: A,
-    maps: std.ArrayList(directory.MappedFile) = .empty,
+    files: std.ArrayList(directory.BlockReader) = .empty,
     fields: std.ArrayList(hnsw.PayloadField) = .empty,
 
     pub fn init(a: A, dir: *directory.Directory, id: []const u8, docs: u32, schema: *const Schema) !PayloadFields {
@@ -36,19 +36,19 @@ pub const PayloadFields = struct {
         for (schema.fields.items, 0..) |def, fid| {
             if (!def.type.isNumeric() or !def.filter_index or def.multi_valued) continue;
             var name: [64]u8 = undefined;
-            var map = try dir.mapSegmentFile(id, try payload_index_mod.baseExt(&name, @intCast(fid)));
-            errdefer map.destroy();
-            const reader = try payload_index_mod.Reader.init(map.bytes(), def);
+            var reader_file = try dir.openBlockReader(id, try payload_index_mod.baseExt(&name, @intCast(fid)));
+            errdefer reader_file.close();
+            const reader = try payload_index_mod.Reader.initSource(reader_file.byteSource(), def);
             if (reader.docs != docs or reader.field != fid) return error.CorruptFile;
             try result.fields.append(a, .{ .fid = @intCast(fid), .tree = reader.tree orelse return error.CorruptFile });
-            try result.maps.append(a, map);
+            try result.files.append(a, reader_file);
         }
         return result;
     }
 
     pub fn deinit(self: *PayloadFields) void {
-        for (self.maps.items) |*map| map.destroy();
-        self.maps.deinit(self.allocator);
+        for (self.files.items) |*file| file.close();
+        self.files.deinit(self.allocator);
         self.fields.deinit(self.allocator);
     }
 };

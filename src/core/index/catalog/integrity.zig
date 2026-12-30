@@ -291,8 +291,9 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
         if (def.type != .json) continue;
         for ([_]@TypeOf(overlay.base){ overlay.base, overlay.changes }) |maybe| if (maybe) |image| {
             for (0..image.rows) |ordinal| {
-                const row = image.rowAt(@intCast(ordinal));
-                for (0..row.len()) |i| try typed_values.validate(def, try row.value(i));
+                if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
+                const row = try image.rowAt(@intCast(ordinal));
+                for (0..row.len()) |i| try typed_values.validate(def, try row.value(scratch.allocator(), i));
             }
         };
     }
@@ -305,9 +306,10 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
         if (def.type.isBinaryColumn()) {
             const col = (try seg.binary_reader.?.field(@intCast(fid))) orelse return error.CorruptFile;
             for (0..seg.meta.num_docs) |doc| {
+                if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
                 const row = try col.row(@intCast(doc));
                 if ((row.len() != 0) != presence.contains(bits, @intCast(doc))) return error.CorruptFile;
-                for (0..row.len()) |i| try typed_values.validate(def, try row.at(i));
+                for (0..row.len()) |i| try typed_values.validate(def, try row.at(scratch.allocator(), i));
             }
         }
         if (def.fast and (def.type == .text or def.type == .string)) {
@@ -509,7 +511,7 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
                 var i: usize = 0;
                 for (fields) |field| if (field.field_id == fid) {
                     if (i >= row.len()) return error.CorruptFile;
-                    const image = try row.at(i);
+                    const image = try row.at(arena, i);
                     const canonical = if (def.type == .json and try json_fields_mod.source(image, def.json_options) == null)
                         json_fields_mod.encodeStored(arena, def.json_options, field.value) catch |err| return if (err == error.OutOfMemory) err else error.CorruptFile
                     else if (def.type.isTypedColumn())
@@ -534,7 +536,7 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
                 const column = (try seg.strings_reader.?.field(@intCast(fid))) orelse return error.CorruptFile;
                 const ords = try column.ordinalsFor(@intCast(doc));
                 for (0..ords.len()) |i| {
-                    const value = try column.term(try ords.at(i));
+                    const value = try column.term(arena, try ords.at(i));
                     var found = false;
                     for (fields) |field| if (field.field_id == fid and std.mem.eql(u8, value, field.value)) {
                         found = true;
@@ -1142,5 +1144,216 @@ test "ZS-491 paged_blocks serves term, postings, positions, offsets, store, merg
         try std.testing.expectEqual(@as(u64, 178), try reader.count(scratch.allocator(), .{ .root = .{ .term = .{ .field = 0, .term = "alpha" } } }));
         try std.testing.expectEqual(@as(u64, 149), try reader.count(scratch.allocator(), .{ .root = .{ .phrase = .{ .field = 0, .terms = &.{ "alpha", "beta", "gamma" } } } }));
         try std.testing.expectEqual(@as(u64, 29), try reader.count(scratch.allocator(), .{ .root = .{ .phrase = .{ .field = 0, .terms = &.{ "alpha", "delta" } } } }));
+    }
+}
+
+test "ZS-493 paged_blocks serves all column formats, spatial trees, filter indexes, COW exports, sorts, and aggregations with zero mmap" {
+    const core = @import("../../root.zig");
+    const Budget = @import("../../runtime/memory.zig").Budget;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestIndex.init();
+    defer fixture.deinit();
+    var export_fixture = try TestIndex.init();
+    defer export_fixture.deinit();
+
+    var schema = schema_mod.Schema.init(a);
+    defer schema.deinit();
+    _ = try schema.addField(.{ .name = "key", .type = .binary, .indexed = false, .stored = true }); // 0: .bincol
+    _ = try schema.addField(.{ .name = "tag", .type = .string, .indexed = false, .stored = true, .fast = true }); // 1: .strcol
+    _ = try schema.addField(.{ .name = "price", .type = .u64, .stored = true, .filter_index = true }); // 2: .column + fi.2
+    _ = try schema.addField(.{ .name = "scores", .type = .i64, .stored = true, .multi_valued = true, .filter_index = true }); // 3: .numlist + fi.3
+    _ = try schema.addField(.{ .name = "ip", .type = .ip, .stored = true }); // 4: .bincol + spatial tree
+    _ = try schema.addField(.{ .name = "loc", .type = .geo_point, .stored = true }); // 5: .bincol + spatial tree
+    _ = try schema.addField(.{ .name = "region", .type = .geo_shape, .stored = true }); // 6: .bincol + spatial tree
+    _ = try schema.addField(.{ .name = "meta", .type = .json, .indexed = false, .stored = true, .json_options = .{ .indexed_paths = &.{ &.{"tier"}, &.{"items", "price"} } } }); // 7: .bincol + fi.7
+    _ = try schema.addField(.{ .name = "slug", .type = .string, .indexed = false, .stored = true, .fast = true }); // 8: unique .strcol
+
+    var writer = try writer_mod.IndexWriter.create(a, io, fixture.path(), &schema);
+    defer writer.deinit();
+    writer.dir.paged_blocks = true;
+
+    for (0..140) |i| {
+        const key_val = try std.fmt.allocPrint(a, "entity-{d:0>5}", .{i});
+        defer a.free(key_val);
+        const tag_val = try std.fmt.allocPrint(a, "cat-{d}", .{i % 7});
+        defer a.free(tag_val);
+        const price_val = try std.fmt.allocPrint(a, "{d}", .{100 + i * 10});
+        defer a.free(price_val);
+        const score_a = try std.fmt.allocPrint(a, "{d}", .{@as(i64, @intCast(i)) - 50});
+        defer a.free(score_a);
+        const score_b = try std.fmt.allocPrint(a, "{d}", .{@as(i64, @intCast(i)) + 50});
+        defer a.free(score_b);
+        const ip_val = try std.fmt.allocPrint(a, "10.0.0.{d}", .{(i % 250) + 1});
+        defer a.free(ip_val);
+        const loc_val = try std.fmt.allocPrint(a, "[37.{d:0>4},127.{d:0>4}]", .{ i * 10, i * 10 });
+        defer a.free(loc_val);
+        const shape_val = "{\"type\":\"Polygon\",\"coordinates\":[[[126.0,36.0],[128.0,36.0],[128.0,38.0],[126.0,38.0],[126.0,36.0]]]}";
+        const json_val = try std.fmt.allocPrint(a, "{{\"tier\":\"t{d}\",\"items\":[{{\"color\":\"red\",\"price\":{d}}},{{\"color\":\"blue\",\"price\":999}}]}}", .{ i % 4, i * 5 });
+        defer a.free(json_val);
+        const slug_val = try std.fmt.allocPrint(a, "slug-{d:0>5}", .{i});
+        defer a.free(slug_val);
+
+        try writer.addEncodedDocument(.{ .fields = &.{
+            .{ .field_id = 0, .value = key_val },
+            .{ .field_id = 1, .value = tag_val },
+            .{ .field_id = 2, .value = price_val },
+            .{ .field_id = 3, .value = score_a },
+            .{ .field_id = 3, .value = score_b },
+            .{ .field_id = 4, .value = ip_val },
+            .{ .field_id = 5, .value = loc_val },
+            .{ .field_id = 6, .value = shape_val },
+            .{ .field_id = 7, .value = json_val },
+            .{ .field_id = 8, .value = slug_val },
+        } });
+        if (i == 79) try writer.commit();
+    }
+    try writer.commit();
+
+    var reader = try writer.reader();
+    defer reader.deinit();
+    for (reader.segments) |*seg| {
+        try std.testing.expect(!seg.term_reader.isMapped());
+        try std.testing.expect(!seg.idx_reader.isMapped());
+        try std.testing.expect(!seg.pos_reader.isMapped());
+        try std.testing.expect(!seg.binary_file.?.isMapped());
+        try std.testing.expect(!seg.strings_file.?.isMapped());
+        try std.testing.expect(!seg.numeric_file.?.isMapped());
+        try std.testing.expect(!seg.column_owner.?.isMapped());
+        try std.testing.expect(seg.store_map.map == null);
+        try std.testing.expect(seg.term_stats_map.map == null);
+        try std.testing.expect(seg.presence_map.map == null);
+        for (seg.payload.fields) |*pf| try std.testing.expect(!pf.isMapped());
+    }
+
+    // Native key tie-order preparation (`prepareNativeKeys` over paged `.bincol` and `.strcol`)
+    const TieOrder = @import("../../query/frame/tie.zig").PreparedTieOrder;
+    const bin_tie = try TieOrder.prepareNativeKeys(a, &reader, 0, "ns/");
+    defer bin_tie.release();
+    try std.testing.expectError(error.InvalidTieOrder, TieOrder.prepareNativeKeys(a, &reader, 1, "ns/"));
+    const str_tie = try TieOrder.prepareNativeKeys(a, &reader, 8, "ns/");
+    defer str_tie.release();
+
+    // Test COW column overlays + `ValueExportPlan` under exact `export_heap_bound` Budget with `paged_blocks = true`!
+    const base = try reader.captureBase();
+    defer base.release();
+    const empty_vals = try core.ValueImage.empty(a, base);
+    defer empty_vals.release();
+    const row_tag = try core.PreparedRow.prepare(a, base.schemaBinding(), 1, &.{.{ .field = 1, .value = .{ .string = "cat-updated" } }});
+    defer row_tag.release();
+    const row_price = try core.PreparedRow.prepare(a, base.schemaBinding(), 2, &.{.{ .field = 2, .value = .{ .u64 = 999_999 } }});
+    defer row_price.release();
+    const row_loc = try core.PreparedRow.prepare(a, base.schemaBinding(), 5, &.{.{ .field = 5, .value = .{ .geo_point = .{ .lat = 35.1, .lon = 129.0 } } }});
+    defer row_loc.release();
+    const row_json = try core.PreparedRow.prepare(a, base.schemaBinding(), 7, &.{.{ .field = 7, .value = .{ .json = "{\"tier\":\"vip\",\"items\":[{\"color\":\"red\",\"price\":7777}]}" } }});
+    defer row_json.release();
+    const updated_vals = try empty_vals.withRows(a, &.{
+        .{ .address = .{ .segment = 0, .doc = 0 }, .field = 1, .row = row_tag },
+        .{ .address = .{ .segment = 0, .doc = 0 }, .field = 2, .row = row_price },
+        .{ .address = .{ .segment = 0, .doc = 0 }, .field = 5, .row = row_loc },
+        .{ .address = .{ .segment = 0, .doc = 0 }, .field = 7, .row = row_json },
+    });
+    defer updated_vals.release();
+    const base_live = try core.LiveImage.baseLiveness(a, base);
+    defer base_live.release();
+    const deleted_live = try base_live.withLiveness(a, &.{.{ .address = .{ .segment = 0, .doc = 5 }, .live = false }});
+    defer deleted_live.release();
+    const snap = try core.Snapshot.derive(a, base, updated_vals, deleted_live);
+    defer snap.release();
+
+    const layout0 = base.layouts()[0].id;
+    const plan = try core.ValueExportPlan.create(a, snap, &.{
+        .{ .layout = layout0, .field = 1 },
+        .{ .layout = layout0, .field = 2 },
+        .{ .layout = layout0, .field = 5 },
+        .{ .layout = layout0, .field = 7 },
+    });
+    defer plan.destroy();
+
+    var export_heap = Budget{ .backing = a, .max_bytes = plan.usage().export_heap_bound, .refund = true };
+    var target_dir = try directory.Directory.create(export_heap.allocator(), io, export_fixture.path());
+    defer target_dir.close();
+    target_dir.paged_blocks = true;
+    const exp_res = try core.exportValues(export_heap.allocator(), plan, .{ .directory = &target_dir });
+    defer exp_res.destroy();
+    try std.testing.expect(export_heap.peak_bytes <= plan.usage().export_heap_bound);
+
+    {
+        const existing_req = export_heap.requested;
+        export_heap.max_bytes = existing_req + plan.usage().reopen_heap_bound;
+        export_heap.peak_bytes = existing_req;
+        const reopened = try core.openExportedBase(export_heap.allocator(), .{ .directory = &target_dir }, exp_res.descriptor(), &.{});
+        defer reopened.release();
+        try std.testing.expect(export_heap.peak_bytes <= existing_req + plan.usage().reopen_heap_bound);
+
+        var exported_reader = try reopened.reader();
+        defer exported_reader.deinit();
+        for (exported_reader.segments) |*seg| {
+            try std.testing.expect(!seg.binary_file.?.isMapped());
+            try std.testing.expect(!seg.strings_file.?.isMapped());
+            try std.testing.expect(!seg.numeric_file.?.isMapped());
+            try std.testing.expect(!seg.column_owner.?.isMapped());
+            for (seg.columns.fields) |*cf| try std.testing.expect(!cf.isMapped());
+            for (seg.payload.fields) |*pf| try std.testing.expect(!pf.isMapped());
+            try checkStructure(a, &exported_reader.schema, seg);
+        }
+
+        var qarena = std.heap.ArenaAllocator.init(a);
+        defer qarena.deinit();
+        const qa = qarena.allocator();
+        // Verify numeric range, multi-valued numeric range, IP CIDR, geo_box, geo_shape, JSON path, JSON nested, sorts, and aggregations!
+        const shape_mod = @import("../../spatial/shape.zig");
+        try std.testing.expectEqual(@as(u64, 1), try exported_reader.count(qa, .{ .root = .{ .range = .{ .field = 2, .min = 999_999, .max = 999_999 } } }));
+        try std.testing.expectEqual(@as(u64, 139), try exported_reader.count(qa, .{ .root = .{ .range = .{ .field = 3, .min = typed_values.parseNumeric(.i64, "-1000") catch unreachable, .max = typed_values.parseNumeric(.i64, "1000") catch unreachable } } }));
+        try std.testing.expectEqual(@as(u64, 139), try exported_reader.count(qa, .{ .root = .{ .ip_range = try typed_values.cidr(4, "10.0.0.0/24") } }));
+        try std.testing.expectEqual(@as(u64, 1), try exported_reader.count(qa, .{ .root = .{ .geo_box = .{ .field = 5, .min_lat = 34.5, .max_lat = 35.5, .min_lon = 128.5, .max_lon = 129.5 } } }));
+        const qshape_bytes = try shape_mod.encodeText(a, "{\"type\":\"Point\",\"coordinates\":[127.0,37.0]}");
+        defer a.free(qshape_bytes);
+        try std.testing.expectEqual(@as(u64, 139), try exported_reader.count(qa, .{ .root = .{ .geo_shape = .{ .field = 6, .relation = .intersects, .input = .{ .encoded = qshape_bytes } } } }));
+        try std.testing.expectEqual(@as(u64, 1), try exported_reader.count(qa, .{ .root = .{ .json_path = .{ .field = 7, .path = &.{"tier"}, .predicate = .{ .equal = .{ .string = "vip" } } } } }));
+
+        // String + numeric sorts + search_after + sort_plan
+        const sorts = [_]core.search.SortSpec{ .{ .field = 1, .kind = .string }, .{ .field = 2, .kind = .numeric, .desc = true } };
+        var splan = try exported_reader.prepareSort(a, &sorts, .{});
+        defer splan.deinit();
+        var p1 = try exported_reader.searchOwned(a, .{ .root = .match_all }, &sorts, 5, null, .{ .sort_plan = &splan });
+        defer p1.deinit();
+        try std.testing.expectEqual(@as(usize, 5), p1.page.hits.len);
+        var p2 = try exported_reader.searchOwned(a, .{ .root = .match_all }, &sorts, 5, p1.page.next, .{ .sort_plan = &splan });
+        defer p2.deinit();
+        try std.testing.expectEqual(@as(usize, 5), p2.page.hits.len);
+
+        // Terms, composite, nested -> top_hits aggregations
+        var terms_agg = try exported_reader.aggregateTerms(a, .{ .root = .match_all }, 1, .{ .limit = 10 });
+        defer terms_agg.deinit();
+        try std.testing.expectEqual(@as(u64, 139), terms_agg.matched_docs);
+
+        var tree_agg = try exported_reader.aggregateTree(a, .{ .root = .match_all }, &.{
+            .{ .name = "by_tag", .field = 1, .kind = .{ .terms = .{ .limit = 10 } } },
+            .{ .name = "comp", .kind = .{ .composite = .{ .size = 10, .sources = &.{ .{ .field = 1 }, .{ .field = 2 } } } } },
+            .{ .name = "items_nested", .field = 7, .kind = .{ .nested = .{ .path = &.{"items"} } }, .children = &.{
+                .{ .name = "top", .kind = .{ .top_hits = .{ .size = 2, .sorts = &.{.{ .field = 2, .kind = .numeric, .desc = true }}, .projections = &.{.{ .field = 7, .json = .{ .path = &.{"items", "color"}, .type = .string } }} } } },
+            } },
+        }, .{});
+        defer tree_agg.deinit();
+        try std.testing.expectEqual(@as(usize, 8), tree_agg.aggregations[0].buckets.len);
+        try std.testing.expect(tree_agg.aggregations[1].buckets.len > 0);
+        try std.testing.expectEqual(@as(usize, 2), tree_agg.aggregations[2].buckets[0].children[0].top_hits.?.len);
+    }
+
+    // Optimize merge on the multi-segment index under `paged_blocks = true`
+    try writer.optimize();
+    try writer.commit();
+    {
+        var merged = try writer.reader();
+        defer merged.deinit();
+        try std.testing.expectEqual(@as(usize, 1), merged.segments.len);
+        const seg = &merged.segments[0];
+        try std.testing.expect(!seg.binary_file.?.isMapped());
+        try std.testing.expect(!seg.strings_file.?.isMapped());
+        try std.testing.expect(!seg.numeric_file.?.isMapped());
+        try std.testing.expect(!seg.column_owner.?.isMapped());
+        for (seg.payload.fields) |*pf| try std.testing.expect(!pf.isMapped());
+        try checkStructure(a, &merged.schema, seg);
     }
 }

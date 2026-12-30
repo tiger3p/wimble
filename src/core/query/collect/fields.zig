@@ -69,11 +69,11 @@ const LocalStringKeys = struct {
         return .{ .sorts = local_sorts, .columns = columns };
     }
 
-    fn restore(self: LocalStringKeys, source: SortedEntry, values: []search_mod.SortValue) !SortedEntry {
+    fn restore(self: LocalStringKeys, a: Allocator, source: SortedEntry, values: []search_mod.SortValue) !SortedEntry {
         @memcpy(values, source.values);
         for (self.columns, values) |column, *value| if (column) |field| {
             if (value.present) {
-                value.text = try field.term(@intCast(value.encoded));
+                value.text = try field.term(a, @intCast(value.encoded));
                 try execution_mod.charge(value.text.len);
             }
             value.encoded = 0;
@@ -400,7 +400,8 @@ const Sink = struct {
                     const selected = try keys.columns[index].?.selectOrdinal(doc_id, spec.selector);
                     value.* = .{ .present = selected != null, .encoded = selected orelse 0 };
                 } else {
-                    const selected = try (try self.seg.stringRow(spec.field, doc_id)).select(spec.selector);
+                    if (scratch == null) scratch = std.heap.ArenaAllocator.init(self.transient);
+                    const selected = try (try self.seg.stringRow(spec.field, doc_id)).select(scratch.?.allocator(), spec.selector);
                     value.* = .{ .present = selected != null, .encoded = 0, .text = selected orelse "" };
                 }
             } else if (spec.kind == .score) {
@@ -427,10 +428,13 @@ const Sink = struct {
     fn finish(self: *Sink) !void {
         if (self.local_keys) |keys| {
             try self.destination.finish(0);
+            var restore_scratch = std.heap.ArenaAllocator.init(self.transient);
+            defer restore_scratch.deinit();
             while (self.destination.take()) |taken| {
                 defer taken.deinit(self.transient);
+                _ = restore_scratch.reset(.retain_capacity);
                 const entry = taken.entry;
-                try offerSorted(self.heap, try keys.restore(entry, self.values), self.transient);
+                try offerSorted(self.heap, try keys.restore(restore_scratch.allocator(), entry, self.values), self.transient);
             }
         }
     }
@@ -449,7 +453,9 @@ pub fn validateAnchorValues(seg: *SegmentReader, sorts: []const search_mod.SortS
         }
         if (spec.kind != .string and v.text.len != 0) return error.InvalidCursor;
         if (spec.kind == .string) {
-            const text = try (try seg.stringRow(spec.field, cursor.last.doc_id)).select(spec.selector);
+            var scratch = std.heap.ArenaAllocator.init(transient);
+            defer scratch.deinit();
+            const text = try (try seg.stringRow(spec.field, cursor.last.doc_id)).select(scratch.allocator(), spec.selector);
             if (v.encoded != 0 or v.present != (text != null) or !std.mem.eql(u8, v.text, text orelse "")) return error.InvalidCursor;
         } else if (spec.kind == .score) {
             if (!v.present or v.encoded != search_mod.encodeSortScore(cursor.last.score)) return error.InvalidCursor;

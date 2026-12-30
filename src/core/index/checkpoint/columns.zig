@@ -29,8 +29,8 @@ pub fn measure(a: std.mem.Allocator, segment: *const Segment, field: u16, defini
                 if (row.len() > std.math.maxInt(u32)) return error.CorruptFile;
                 var row_bytes: u64 = std.math.add(u64, 4, std.math.mul(u64, @as(u64, row.len()) + 1, 4) catch return error.ExportTooLarge) catch return error.ExportTooLarge;
                 for (0..row.len()) |i| {
-                    const v = try row.at(i);
-                    row_bytes = std.math.add(u64, row_bytes, v.len) catch return error.ExportTooLarge;
+                    const vlen = try row.byteLen(i);
+                    row_bytes = std.math.add(u64, row_bytes, vlen) catch return error.ExportTooLarge;
                     if (row_bytes > std.math.maxInt(u32)) return error.FieldTooLong;
                 }
                 total = std.math.add(u64, total, row_bytes) catch return error.ExportTooLarge;
@@ -64,13 +64,44 @@ pub fn emit(a: std.mem.Allocator, sink: bytes.Sink, segment: *const Segment, fie
     try writer.offsets.ensureTotalCapacityPrecise(a, ids.len + 1);
     var points: std.ArrayList(spatial.Point) = .empty;
     defer points.deinit(a);
+    var owned_coords: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_coords.items) |buf| a.free(buf);
+        owned_coords.deinit(a);
+    }
     for (ids) |doc| {
         if (kind == .numeric) {
             try writer.numeric(try segment.numericRow(field, doc));
         } else {
             const row = if (kind == .strings) try segment.stringRow(field, doc) else try segment.binaryRow(field, doc);
             try writer.binary(row);
-            if (spec != null) for (0..row.len()) |i| try points.append(a, .{ .doc = doc, .value = try row.at(i) });
+            if (spec) |s| {
+                const width = @as(usize, s.dimensions) * s.bytes_per_axis;
+                for (0..row.len()) |i| {
+                    const coord_slice: []const u8 = switch (row) {
+                        .empty => unreachable,
+                        .slice => |v| try s.coordinates(v[i]),
+                        .stored => |v| if (v.paged != null) blk_sp: {
+                            var tmp: [128]u8 = undefined;
+                            const c = try v.readCoordinates(i, s, &tmp);
+                            const duped = try a.dupe(u8, c);
+                            errdefer a.free(duped);
+                            try owned_coords.append(a, duped);
+                            break :blk_sp duped[0..width];
+                        } else try s.coordinates(try v.at(a, i)),
+                        .overlay => |v| if (v.paged != null) blk_ov: {
+                            var tmp: [128]u8 = undefined;
+                            const c = try v.readCoordinates(i, s, &tmp);
+                            const duped = try a.dupe(u8, c);
+                            errdefer a.free(duped);
+                            try owned_coords.append(a, duped);
+                            break :blk_ov duped[0..width];
+                        } else try s.coordinates(try v.value(a, i)),
+                        .strings => return error.CorruptFile,
+                    };
+                    try points.append(a, .{ .doc = doc, .value = coord_slice });
+                }
+            }
         }
     }
     if (spec) |s| try writer.finishSpatial(s, points.items) else try writer.finish();
@@ -92,7 +123,7 @@ pub fn changedDocuments(a: std.mem.Allocator, segment: *const Segment, field: u1
         @as(usize, if (segment.columns.ram) |ram| ram.count(field) else 0);
     try result.ensureTotalCapacityPrecise(a, @min(capacity, segment.meta.num_docs));
     while ((old != null and index < old.?.rows) or next != null) {
-        const from_file: ?u32 = if (old != null and index < old.?.rows) old.?.doc(index) else null;
+        const from_file: ?u32 = if (old != null and index < old.?.rows) try old.?.doc(index) else null;
         const doc = if (from_file == null) next.?.doc else if (next == null) from_file.? else @min(from_file.?, next.?.doc);
         result.appendAssumeCapacity(doc);
         if (from_file == doc) index += 1;

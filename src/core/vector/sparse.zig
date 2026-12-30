@@ -658,7 +658,7 @@ inline fn completeZeroScores(
         if (has_predicate) {
             try execution.check();
             stats.predicate_docs_tested += 1;
-            if (!predicate.matches(doc)) continue;
+            if (!try predicate.matches(doc)) continue;
         }
         while (window) |current| {
             if (doc < current.end) break;
@@ -736,7 +736,7 @@ fn consumeWord(
         if (has_predicate) {
             if (local_work) try execution.checkLocalWork(work) else try execution.checkInScope(scope);
             stats.predicate_docs_tested += 1;
-            if (!predicate.matches(doc)) continue;
+            if (!try predicate.matches(doc)) continue;
         }
         if (prechecked) {
             work.used += 1;

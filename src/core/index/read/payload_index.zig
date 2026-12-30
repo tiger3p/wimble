@@ -169,16 +169,36 @@ const Builder = struct {
         try self.entries.append(self.a, .{ .path = 0, .key = try self.a.dupe(u8, &numericKey(value)), .doc = doc });
     }
     fn json(self: *Builder, doc: u32, bytes: []const u8) !void {
-        var iterator = try json_mod.Iterator.init(bytes, self.def.json_options);
-        while (try iterator.next()) |entry| {
-            try execution_mod.charge(1);
-            for (self.paths, 0..) |path, i| {
-                try execution_mod.charge(1 + @min(path.len, entry.path.len));
-                if (!std.mem.eql(u8, path, entry.path)) continue;
-                try self.entries.append(self.a, .{ .path = @intCast(i), .key = try jsonKey(self.a, entry.value), .doc = doc });
-                break;
+        return self.jsonSpan(doc, .fromSlice(bytes), 0, bytes.len);
+    }
+    fn jsonSpan(self: *Builder, doc: u32, source: f.ByteSource, offset: u64, len: u64) !void {
+        const LeafCollector = struct {
+            builder: *Builder,
+            doc: u32,
+            pub fn visitValue(c: *@This(), path: []const u8, value: json_mod.Value) !void {
+                try execution_mod.charge(1);
+                for (c.builder.paths, 0..) |p, i| {
+                    try execution_mod.charge(1 + @min(p.len, path.len));
+                    if (!std.mem.eql(u8, p, path)) continue;
+                    try c.builder.entries.append(c.builder.a, .{ .path = @intCast(i), .key = try jsonKey(c.builder.a, value), .doc = c.doc });
+                    break;
+                }
             }
-        }
+            pub fn visitStringRange(c: *@This(), path: []const u8, src: f.ByteSource, str_off: u64, str_len: usize) !void {
+                try execution_mod.charge(1);
+                for (c.builder.paths, 0..) |p, i| {
+                    try execution_mod.charge(1 + @min(p.len, path.len));
+                    if (!std.mem.eql(u8, p, path)) continue;
+                    const key_bytes = try c.builder.a.alloc(u8, 1 + str_len);
+                    key_bytes[0] = 2;
+                    try src.readExact(str_off, key_bytes[1..]);
+                    try c.builder.entries.append(c.builder.a, .{ .path = @intCast(i), .key = key_bytes, .doc = c.doc });
+                    break;
+                }
+            }
+        };
+        var collector = LeafCollector{ .builder = self, .doc = doc };
+        try json_codec.visitSourceEvents(source, offset, len, self.def.json_options, false, &collector);
     }
     fn writeNumeric(self: *Builder, dir: *directory.Directory, id: []const u8, ext: []const u8, field: u16, docs: u32) !void {
         const spatial = tree_mod;
@@ -263,79 +283,121 @@ const Output = struct {
         try self.bytes(&buffer);
     }
 };
-const Term = struct {
+const TermSpan = struct {
     path: u16,
-    key: []const u8,
-    docs: []const u8,
-    fn count(self: Term) usize {
-        return self.docs.len / 4;
-    }
+    key_off: u64,
+    key_len: usize,
+    docs_off: u64,
+    doc_count: usize,
 };
 pub const Reader = struct {
-    image: []const u8,
+    source: f.ByteSource = .{ .slice = &.{} },
     field: u16,
     docs: u32,
     json: bool,
     terms: u32,
     table: usize,
     tree: ?tree_mod.Reader = null,
+    receipt: checksum_mod.Receipt = .{ .size = 0, .crc32 = 0 },
     pub fn init(image: []const u8, def: schema_mod.FieldDef) !Reader {
-        return initMode(image, def, true);
+        return initSource(.fromSlice(image), def);
+    }
+    pub fn initSource(source: f.ByteSource, def: schema_mod.FieldDef) !Reader {
+        return initModeSource(source, def, true);
     }
 
     /// Numeric snapshot open validates framing, checksum, schema and point
     /// membership. The full tree-cell proof remains an offline integrity task.
     pub fn open(image: []const u8, def: schema_mod.FieldDef) !Reader {
-        return initMode(image, def, false);
+        return openSource(.fromSlice(image), def);
+    }
+    pub fn openSource(source: f.ByteSource, def: schema_mod.FieldDef) !Reader {
+        return initModeSource(source, def, false);
     }
 
-    fn initMode(image: []const u8, def: schema_mod.FieldDef, validate_tree: bool) !Reader {
-        if (image.len < header + 20 or f.getU32(image, 0) != magic or f.getU16(image, 4) != 1 or image[6] > 1) return error.CorruptFile;
-        if (checksum_mod.Crc32.hash(image[0 .. image.len - 4]) != f.getU32(image, image.len - 4)) return error.CorruptFile;
-        if (image[6] == 0) {
-            if (!def.type.isNumeric() or f.getU32(image, 13) != 0) return error.CorruptFile;
-            const tree = try tree_mod.Reader.init(image[header .. image.len - 4]);
-            if (tree.spec.prefix or tree.spec.dimensions != 1 or tree.spec.bytes_per_axis != 8 or tree.docs != f.getU32(image, 9)) return error.CorruptFile;
-            const reader = Reader{ .image = image, .field = f.getU16(image, 7), .docs = tree.docs, .json = false, .terms = 0, .table = 0, .tree = tree };
+    fn initModeSource(source: f.ByteSource, def: schema_mod.FieldDef, validate_tree: bool) !Reader {
+        const total = std.math.cast(usize, source.len()) orelse return error.CorruptFile;
+        if (total < header + 20) return error.CorruptFile;
+        var hdr: [header]u8 = undefined;
+        try source.readExact(0, &hdr);
+        if (f.getU32(&hdr, 0) != magic or f.getU16(&hdr, 4) != 1 or hdr[6] > 1) return error.CorruptFile;
+        var tail: [12]u8 = undefined;
+        try source.readExact(total - 12, &tail);
+        const body_crc = try source.crc32Range(0, total - 4);
+        if (body_crc != f.getU32(&tail, 8)) return error.CorruptFile;
+        const receipt = checksum_mod.Receipt{ .size = total, .crc32 = checksum_mod.Crc32.extend(body_crc, tail[8..12]) };
+        if (hdr[6] == 0) {
+            if (!def.type.isNumeric() or f.getU32(&hdr, 13) != 0) return error.CorruptFile;
+            const tree = try tree_mod.Reader.initSource(try source.subSource(header, total - 4 - header));
+            if (tree.spec.prefix or tree.spec.dimensions != 1 or tree.spec.bytes_per_axis != 8 or tree.docs != f.getU32(&hdr, 9)) return error.CorruptFile;
+            const reader = Reader{ .source = source, .field = f.getU16(&hdr, 7), .docs = tree.docs, .json = false, .terms = 0, .table = 0, .tree = tree, .receipt = receipt };
             if (validate_tree) try reader.validateContents(def);
             return reader;
         }
-        const table = f.getU64(image, image.len - 12);
-        const terms = f.getU32(image, 13);
-        if (table < header or table > image.len - 12 or (@as(u64, terms) + 1) * 8 != image.len - 12 - table) return error.CorruptFile;
-        const r = Reader{ .image = image, .field = f.getU16(image, 7), .docs = f.getU32(image, 9), .json = true, .terms = terms, .table = @intCast(table) };
-        if (def.type != .json or r.offset(0) != header or r.offset(terms) != table) return error.CorruptFile;
-        var prev: ?Term = null;
+        const table = f.getU64(&tail, 0);
+        const terms = f.getU32(&hdr, 13);
+        if (table < header or table > total - 12 or (@as(u64, terms) + 1) * 8 != total - 12 - table) return error.CorruptFile;
+        const r = Reader{ .source = source, .field = f.getU16(&hdr, 7), .docs = f.getU32(&hdr, 9), .json = true, .terms = terms, .table = @intCast(table), .receipt = receipt };
+        if (def.type != .json or (try r.offsetChecked(0)) != header or (try r.offsetChecked(terms)) != table) return error.CorruptFile;
+        var prev: ?TermSpan = null;
         for (0..terms) |i| {
-            const begin = r.offset(i);
-            const end = r.offset(i + 1);
+            const begin = try r.offsetChecked(i);
+            const end = try r.offsetChecked(i + 1);
             if (begin > end or end > table or end - begin < 10) return error.CorruptFile;
-            const bytes = image[@intCast(begin)..@intCast(end)];
-            const key_len = f.getU32(bytes, 2);
-            if (key_len > bytes.len - 10) return error.CorruptFile;
-            const count = f.getU32(bytes, 6 + key_len);
-            if (count == 0 or @as(u64, count) * 4 != bytes.len - key_len - 10) return error.CorruptFile;
-            const entry = r.term(@intCast(i));
-            if (entry.path >= def.json_options.indexed_paths.len or entry.key.len == 0) return error.CorruptFile;
-            switch (entry.key[0]) {
+            const entry_len = end - begin;
+            var thdr: [6]u8 = undefined;
+            try source.readExact(begin, &thdr);
+            const path = f.getU16(&thdr, 0);
+            const key_len: u64 = f.getU32(&thdr, 2);
+            if (key_len == 0 or key_len > entry_len - 10 or path >= def.json_options.indexed_paths.len) return error.CorruptFile;
+            const count = try source.readU32(begin + 6 + key_len);
+            if (count == 0 or @as(u64, count) * 4 != entry_len - key_len - 10) return error.CorruptFile;
+            const key_off = begin + 6;
+            var tag_byte: [1]u8 = undefined;
+            try source.readExact(key_off, &tag_byte);
+            switch (tag_byte[0]) {
                 0 => {
-                    if (entry.key.len != 17) return error.CorruptFile;
-                    const encoded = std.mem.readInt(u128, entry.key[1..17], .big);
+                    if (key_len != 17) return error.CorruptFile;
+                    var num_buf: [16]u8 = undefined;
+                    try source.readExact(key_off + 1, &num_buf);
+                    const encoded = std.mem.readInt(u128, &num_buf, .big);
                     const number: f128 = @bitCast(if (encoded >> 127 != 0) encoded ^ (@as(u128, 1) << 127) else ~encoded);
                     if (!std.math.isFinite(number) or encoded == (@as(u128, 1) << 127) - 1) return error.CorruptFile;
                 },
-                1 => if (entry.key.len != 2 or entry.key[1] > 1) return error.CorruptFile,
-                2 => if (!std.unicode.utf8ValidateSlice(entry.key[1..])) return error.CorruptFile,
+                1 => {
+                    if (key_len != 2) return error.CorruptFile;
+                    var bool_b: [1]u8 = undefined;
+                    try source.readExact(key_off + 1, &bool_b);
+                    if (bool_b[0] > 1) return error.CorruptFile;
+                },
+                2 => if (!try source.validateUtf8Range(key_off + 1, key_len - 1)) return error.CorruptFile,
                 else => return error.CorruptFile,
             }
-            if (prev) |p| if (p.path > entry.path or (p.path == entry.path and std.mem.order(u8, p.key, entry.key) != .lt)) return error.CorruptFile;
-            var previous_doc: ?u32 = null;
-            for (0..entry.count()) |j| {
-                const doc = f.getU32(entry.docs, j * 4);
-                if (doc >= r.docs or (previous_doc != null and doc <= previous_doc.?)) return error.CorruptFile;
-                previous_doc = doc;
+            const cur = TermSpan{
+                .path = path,
+                .key_off = key_off,
+                .key_len = @intCast(key_len),
+                .docs_off = begin + 10 + key_len,
+                .doc_count = count,
+            };
+            if (prev) |p| {
+                if (p.path > cur.path) return error.CorruptFile;
+                if (p.path == cur.path and (try source.compareRanges(p.key_off, p.key_len, cur.key_off, cur.key_len)) != .lt) return error.CorruptFile;
             }
-            prev = entry;
+            var previous_doc: ?u32 = null;
+            var j: usize = 0;
+            var doc_buf: [256 * 4]u8 = undefined;
+            while (j < cur.doc_count) {
+                const batch: usize = @min(@as(usize, 256), cur.doc_count - j);
+                try source.readExact(cur.docs_off + @as(u64, j) * 4, doc_buf[0 .. batch * 4]);
+                for (0..batch) |bi| {
+                    const doc = f.getU32(&doc_buf, bi * 4);
+                    if (doc >= r.docs or (previous_doc != null and doc <= previous_doc.?)) return error.CorruptFile;
+                    previous_doc = doc;
+                }
+                j += batch;
+            }
+            prev = cur;
         }
         return r;
     }
@@ -343,49 +405,105 @@ pub const Reader = struct {
         if (self.json) return;
         const tree = self.tree orelse return error.CorruptFile;
         try tree.validateStructure();
-        for (0..tree.count) |i| if (!typed_mod.validNumericEncoding(def.type, std.mem.readInt(u64, tree.pointAt(i).value[0..8], .big))) return error.CorruptFile;
+        for (0..tree.count) |i| {
+            const pt = try tree.pointAtValue(i);
+            if (!typed_mod.validNumericEncoding(def.type, std.mem.readInt(u64, pt.slice()[0..8], .big))) return error.CorruptFile;
+        }
     }
     pub fn integrityReceipt(self: Reader) checksum_mod.Receipt {
-        const footer = self.image[self.image.len - 4 ..];
-        return .{ .size = self.image.len, .crc32 = checksum_mod.Crc32.extend(f.getU32(footer, 0), footer) };
+        return self.receipt;
     }
-    fn offset(self: Reader, n: usize) u64 {
-        return f.getU64(self.image, self.table + n * 8);
+    inline fn sliceBytes(self: Reader) ?[]const u8 {
+        const s = self.source.sliceOrNull() orelse return null;
+        return if (s.len != 0) s else null;
     }
-    fn term(self: Reader, n: u32) Term {
-        const bytes = self.image[@intCast(self.offset(n))..@intCast(self.offset(@as(usize, n) + 1))];
-        const length = f.getU32(bytes, 2);
-        return .{ .path = f.getU16(bytes, 0), .key = bytes[6..][0..length], .docs = bytes[10 + length ..] };
+    fn offsetChecked(self: Reader, n: usize) error{CorruptFile}!u64 {
+        const off = self.table + n * 8;
+        if (self.sliceBytes()) |img| {
+            if (off + 8 > img.len) return error.CorruptFile;
+            return f.getU64(img, off);
+        }
+        return self.source.readU64(off) catch error.CorruptFile;
+    }
+    fn termSpan(self: Reader, n: u32) error{CorruptFile}!TermSpan {
+        if (n >= self.terms) return error.CorruptFile;
+        if (self.sliceBytes()) |img| {
+            const begin = try self.offsetChecked(n);
+            const end = try self.offsetChecked(@as(usize, n) + 1);
+            if (begin > end or end > img.len or end - begin < 10) return error.CorruptFile;
+            const b_usize: usize = @intCast(begin);
+            const e_usize: usize = @intCast(end);
+            const length: usize = f.getU32(img, b_usize + 2);
+            if (length > e_usize - b_usize - 10) return error.CorruptFile;
+            return .{
+                .path = f.getU16(img, b_usize),
+                .key_off = begin + 6,
+                .key_len = length,
+                .docs_off = begin + 10 + length,
+                .doc_count = (e_usize - b_usize - 10 - length) / 4,
+            };
+        }
+        var pair: [16]u8 = undefined;
+        self.source.readExact(self.table + @as(u64, n) * 8, &pair) catch return error.CorruptFile;
+        const begin = f.getU64(&pair, 0);
+        const end = f.getU64(&pair, 8);
+        if (begin > end or end - begin < 10) return error.CorruptFile;
+        var thdr: [6]u8 = undefined;
+        self.source.readExact(begin, &thdr) catch return error.CorruptFile;
+        const length: usize = f.getU32(&thdr, 2);
+        const entry_len = std.math.cast(usize, end - begin) orelse return error.CorruptFile;
+        if (length > entry_len - 10) return error.CorruptFile;
+        return .{
+            .path = f.getU16(&thdr, 0),
+            .key_off = begin + 6,
+            .key_len = length,
+            .docs_off = begin + 10 + length,
+            .doc_count = (entry_len - 10 - length) / 4,
+        };
+    }
+    fn compareTermKey(self: Reader, ts: TermSpan, key: []const u8) error{CorruptFile}!std.math.Order {
+        if (self.sliceBytes()) |img| {
+            return std.mem.order(u8, img[@intCast(ts.key_off)..][0..ts.key_len], key);
+        }
+        return self.source.compareRange(ts.key_off, ts.key_len, key) catch error.CorruptFile;
+    }
+    fn docAt(self: Reader, ts: TermSpan, j: usize) error{CorruptFile}!u32 {
+        if (self.sliceBytes()) |img| {
+            return f.getU32(img, @as(usize, @intCast(ts.docs_off)) + j * 4);
+        }
+        return self.source.readU32(ts.docs_off + @as(u64, j) * 4) catch error.CorruptFile;
     }
     fn contains(self: Reader, path: u16, key: []const u8, doc: u32) !bool {
         var low: u32 = 0;
         var high = self.terms;
         while (low < high) {
-            const mid = low + (high - low) / 2;
-            const entry = self.term(mid);
-            try execution_mod.charge(1 + @min(entry.key.len, key.len));
-            if (entry.path < path or (entry.path == path and std.mem.order(u8, entry.key, key) == .lt)) low = mid + 1 else high = mid;
+            const mid = low + (hi_sub: {
+                break :hi_sub high - low;
+            }) / 2;
+            const entry = try self.termSpan(mid);
+            try execution_mod.charge(1 + @min(entry.key_len, key.len));
+            if (entry.path < path or (entry.path == path and (try self.compareTermKey(entry, key)) == .lt)) low = mid + 1 else high = mid;
         }
         if (low == self.terms) return false;
-        const entry = self.term(low);
-        if (entry.path != path or !std.mem.eql(u8, entry.key, key)) return false;
+        const entry = try self.termSpan(low);
+        if (entry.path != path or entry.key_len != key.len or (try self.compareTermKey(entry, key)) != .eq) return false;
         var begin: usize = 0;
-        var end = entry.count();
+        var end = entry.doc_count;
         while (begin < end) {
             try execution_mod.charge(1);
             const mid = begin + (end - begin) / 2;
-            if (f.getU32(entry.docs, mid * 4) < doc) begin = mid + 1 else end = mid;
+            if ((try self.docAt(entry, mid)) < doc) begin = mid + 1 else end = mid;
         }
-        return begin < entry.count() and f.getU32(entry.docs, begin * 4) == doc;
+        return begin < entry.doc_count and (try self.docAt(entry, begin)) == doc;
     }
-    fn lower(self: Reader, path: u16, key: []const u8, inclusive: bool) execution_mod.Error!u32 {
+    fn lower(self: Reader, path: u16, key: []const u8, inclusive: bool) (execution_mod.Error || error{CorruptFile})!u32 {
         var low: u32 = 0;
         var high = self.terms;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            const t = self.term(mid);
-            try execution_mod.charge(1 + @min(t.key.len, key.len));
-            const cmp = std.mem.order(u8, t.key, key);
+            const t = try self.termSpan(mid);
+            try execution_mod.charge(1 + @min(t.key_len, key.len));
+            const cmp = try self.compareTermKey(t, key);
             if (t.path < path or (t.path == path and (cmp == .lt or (!inclusive and cmp == .eq)))) low = mid + 1 else high = mid;
         }
         return low;
@@ -402,20 +520,26 @@ pub fn buildBase(a: A, dir: *directory.Directory, id: []const u8, docs: u32, sch
         const scratch = arena.allocator();
         var builder = try Builder.init(scratch, def);
         if (def.type.isNumeric()) {
-            var mapping = try dir.mapSegmentFile(id, if (def.multi_valued) directory.ext_numeric_lists else directory.ext_column);
-            defer mapping.destroy();
+            var reader_file = try dir.openBlockReader(id, if (def.multi_valued) directory.ext_numeric_lists else directory.ext_column);
+            defer reader_file.close();
             if (def.multi_valued) {
-                const source = try numeric_mod.Reader.init(mapping.bytes());
+                const source = try numeric_mod.Reader.initSource(reader_file.byteSource());
                 const column = (try source.field(@intCast(fid))) orelse return error.CorruptFile;
-                try builder.entries.ensureTotalCapacityPrecise(scratch, column.values.len / 8);
+                try builder.entries.ensureTotalCapacityPrecise(scratch, column.valueCount());
                 for (0..docs) |doc| {
                     const row = try column.row(@intCast(doc));
                     for (0..row.len()) |i| try builder.number(@intCast(doc), try row.at(i));
                 }
             } else {
-                var present_map = try dir.mapSegmentFile(id, directory.ext_presence);
-                defer present_map.destroy();
-                const presence = try values_presence_mod.Reader.init(present_map.bytes(), docs, schema.numFields());
+                var present_file: directory.BlockReader = .{};
+                defer present_file.close();
+                const presence_bytes: []const u8 = if (dir.paged_blocks and !dir.isRam())
+                    try dir.readSegmentFileAllocExact(scratch, id, directory.ext_presence, 16 + values_presence_mod.maskBytes(docs) * @as(usize, schema.numFields()))
+                else blk_p: {
+                    present_file = try dir.openBlockReader(id, directory.ext_presence);
+                    break :blk_p present_file.slice().?;
+                };
+                const presence = try values_presence_mod.Reader.init(presence_bytes, docs, schema.numFields());
                 // Reserve by present values, not by all documents: sparse fields
                 // must not allocate a dense Entry array. Ignore padding bits.
                 const present = presence.column(@intCast(fid));
@@ -427,18 +551,21 @@ pub fn buildBase(a: A, dir: *directory.Directory, id: []const u8, docs: u32, sch
                     values += @popCount(if (i + 1 == present.len) byte & tail_mask else byte);
                 }
                 try builder.entries.ensureTotalCapacityPrecise(scratch, values);
-                const source = try column_codec.ColumnReader.init(mapping.bytes());
+                const source = try column_codec.ColumnReader.initSource(reader_file.byteSource());
                 var cursor = try source.cursor((try source.columnForField(@intCast(fid))) orelse return error.CorruptFile);
                 for (0..docs) |doc| if (values_presence_mod.contains(presence.column(@intCast(fid)), @intCast(doc))) try builder.number(@intCast(doc), try cursor.get(@intCast(doc)));
             }
         } else {
-            var mapping = try dir.mapSegmentFile(id, directory.ext_binary);
-            defer mapping.destroy();
-            const source = try binary_mod.Reader.init(mapping.bytes());
+            var reader_file = try dir.openBlockReader(id, directory.ext_binary);
+            defer reader_file.close();
+            const source = try binary_mod.Reader.initSource(reader_file.byteSource());
             const column = (try source.field(@intCast(fid))) orelse return error.CorruptFile;
             for (0..docs) |doc| {
                 const row = try column.row(@intCast(doc));
-                for (0..row.len()) |i| try builder.json(@intCast(doc), try row.at(i));
+                for (0..row.len()) |i| {
+                    const span_val = try row.valueSpan(i);
+                    try builder.jsonSpan(@intCast(doc), span_val.source, span_val.offset, span_val.len);
+                }
             }
         }
         var name: [64]u8 = undefined;
@@ -451,30 +578,51 @@ pub fn buildColumnImage(a: A, dir: *directory.Directory, id: []const u8, ref: cd
     defer arena.deinit();
     var builder = try Builder.init(arena.allocator(), def);
     var name: [64]u8 = undefined;
-    var mapping = try dir.mapSegmentFile(id, try ref.ext(&name, stamp));
-    defer mapping.destroy();
-    const source = try cd.Reader.init(mapping.bytes());
+    var reader_file = try dir.openBlockReader(id, try ref.ext(&name, stamp));
+    defer reader_file.close();
+    const source = try cd.Reader.initSource(reader_file.byteSource());
     if (def.type.isNumeric()) {
         var values: usize = 0;
         for (0..source.rows) |n| {
             try execution_mod.charge(1);
-            values = std.math.add(usize, values, source.rowAt(@intCast(n)).len()) catch return error.FilterIndexTooLarge;
+            values = std.math.add(usize, values, (try source.rowAt(@intCast(n))).len()) catch return error.FilterIndexTooLarge;
         }
         try builder.entries.ensureTotalCapacityPrecise(arena.allocator(), values);
     }
     for (0..source.rows) |n| {
-        const row = source.rowAt(@intCast(n));
-        const doc = source.doc(@intCast(n));
+        const row = try source.rowAt(@intCast(n));
+        const doc = try source.doc(@intCast(n));
         if (def.type.isNumeric()) {
             for (0..row.len()) |i| try builder.number(doc, try row.number(i));
         } else {
-            for (0..row.len()) |i| try builder.json(doc, try row.value(i));
+            for (0..row.len()) |i| {
+                const span_val = try row.valueSpan(i);
+                try builder.jsonSpan(doc, span_val.source, span_val.offset, span_val.len);
+            }
         }
     }
     try builder.write(dir, id, try overlayExt(&name, ref.field, stamp), ref.field, source.docs);
 }
 const Bound = struct { key: ?[]const u8 = null, inclusive: bool = true };
-const Field = struct { id: u16, def: schema_mod.FieldDef, base_stamp: u64 = 0, delta_stamp: u64 = 0, base_map: directory.MappedFile, base: Reader, delta_map: ?directory.MappedFile = null, delta: ?Reader = null, shadows: ?cd.Reader = null, numeric_source: ?*const NumericSource = null, ordered_documents: bool = false, document_source: union(enum) { absent, pending, validated: *const DocumentSource } = .absent };
+const Field = struct {
+    id: u16,
+    def: schema_mod.FieldDef,
+    base_stamp: u64 = 0,
+    delta_stamp: u64 = 0,
+    base_file: directory.BlockReader = .{},
+    base: Reader,
+    delta_file: ?directory.BlockReader = null,
+    delta: ?Reader = null,
+    shadows: ?cd.Reader = null,
+    numeric_source: ?*const NumericSource = null,
+    ordered_documents: bool = false,
+    document_source: union(enum) { absent, pending, validated: *const DocumentSource } = .absent,
+    pub fn isMapped(self: *const Field) bool {
+        if (self.base_file.isMapped()) return true;
+        if (self.delta_file) |*df| if (df.isMapped()) return true;
+        return false;
+    }
+};
 
 /// Issued only after the snapshot checks both physical indexes against their
 /// columns. The pointer binds the immutable maps and shadow domain together;
@@ -514,25 +662,29 @@ pub const DocumentRange = struct {
     fn bound(self: DocumentRange, value: u64, exclusive: bool) !u32 {
         const field = self.source.field();
         if (field.base.docs == 0) return 0;
-        const first = std.mem.readInt(u64, field.base.tree.?.pointOrdinal(0).value[0..8], .big);
+        const first_pt = try field.base.tree.?.pointOrdinalValue(0);
+        const first = std.mem.readInt(u64, first_pt.slice()[0..8], .big);
         if (value < first or (!exclusive and value == first)) return 0;
-        const last = std.mem.readInt(u64, field.base.tree.?.pointOrdinal(field.base.docs - 1).value[0..8], .big);
+        const last_pt = try field.base.tree.?.pointOrdinalValue(field.base.docs - 1);
+        const last = std.mem.readInt(u64, last_pt.slice()[0..8], .big);
         if (value > last or (exclusive and value == last)) return field.base.docs;
         var low: u32 = 0;
         var high = field.base.docs;
         while (low < high) {
             try execution_mod.charge(1);
             const mid = low + (high - low) / 2;
-            const found = std.mem.readInt(u64, field.base.tree.?.pointOrdinal(mid).value[0..8], .big);
+            const mid_pt = try field.base.tree.?.pointOrdinalValue(mid);
+            const found = std.mem.readInt(u64, mid_pt.slice()[0..8], .big);
             if (found < value or (exclusive and found == value)) low = mid + 1 else high = mid;
         }
         return low;
     }
 
-    pub fn matches(self: DocumentRange, doc: u32) bool {
+    pub fn matches(self: DocumentRange, doc: u32) error{CorruptFile}!bool {
         const field = self.source.field();
         if (doc >= field.base.docs) return false;
-        const value = std.mem.readInt(u64, field.base.tree.?.pointOrdinal(doc).value[0..8], .big);
+        const pt = try field.base.tree.?.pointOrdinalValue(doc);
+        const value = std.mem.readInt(u64, pt.slice()[0..8], .big);
         return value >= self.minimum and value <= self.maximum;
     }
 
@@ -635,8 +787,8 @@ pub const View = struct {
         var list: std.ArrayList(Field) = .empty;
         errdefer {
             for (list.items) |*field| {
-                field.base_map.destroy();
-                if (field.delta_map) |*m| m.destroy();
+                field.base_file.close();
+                if (field.delta_file) |*df| df.close();
             }
             list.deinit(a);
         }
@@ -645,16 +797,16 @@ pub const View = struct {
             var name: [64]u8 = undefined;
             const overlay = segment.columns.field(@intCast(fid));
             const ext = if (overlay != null and overlay.?.ref.base != 0) try overlayExt(&name, @intCast(fid), overlay.?.ref.base) else try baseExt(&name, @intCast(fid));
-            var mapping = try dir.mapSegmentFile(id, ext);
-            errdefer mapping.destroy();
-            const base = try Reader.open(mapping.bytes(), def);
+            var base_file = try dir.openBlockReader(id, ext);
+            errdefer base_file.close();
+            const base = try Reader.openSource(base_file.byteSource(), def);
             if (base.field != fid or base.docs != docs) return error.CorruptFile;
-            var field = Field{ .id = @intCast(fid), .def = def, .base_stamp = if (overlay) |o| o.ref.base else 0, .base_map = mapping, .base = base };
-            errdefer if (field.delta_map) |*m| m.destroy();
+            var field = Field{ .id = @intCast(fid), .def = def, .base_stamp = if (overlay) |o| o.ref.base else 0, .base_file = base_file, .base = base };
+            errdefer if (field.delta_file) |*df| df.close();
             if (overlay) |o| if (o.ref.delta != 0) {
                 field.delta_stamp = o.ref.delta;
-                field.delta_map = try dir.mapSegmentFile(id, try overlayExt(&name, @intCast(fid), o.ref.delta));
-                field.delta = try Reader.open(field.delta_map.?.bytes(), def);
+                field.delta_file = try dir.openBlockReader(id, try overlayExt(&name, @intCast(fid), o.ref.delta));
+                field.delta = try Reader.openSource(field.delta_file.?.byteSource(), def);
                 if (field.delta.?.field != fid or field.delta.?.docs != docs) return error.CorruptFile;
                 field.shadows = o.changes orelse return error.CorruptFile;
             };
@@ -683,10 +835,10 @@ pub const View = struct {
                 overlayExt(&name, field.id, field.base_stamp) catch return null
             else
                 baseExt(&name, field.id) catch return null;
-            if (std.mem.eql(u8, ext, base_name)) return field.base_map.bytes();
-            if (field.delta_map) |*map| {
+            if (std.mem.eql(u8, ext, base_name)) return field.base_file.slice();
+            if (field.delta_file) |*df| {
                 const delta_name = overlayExt(&name, field.id, field.delta_stamp) catch return null;
-                if (std.mem.eql(u8, ext, delta_name)) return map.bytes();
+                if (std.mem.eql(u8, ext, delta_name)) return df.slice();
             }
         }
         return null;
@@ -735,11 +887,11 @@ pub const View = struct {
                     try execution_mod.charge(1);
                     if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
                     const allocator = scratch.allocator();
-                    const doc: u32 = if (source) |s| s.doc(@intCast(row_index)) else @intCast(row_index);
-                    const row: cv.BytesRow = if (source) |s| .{ .overlay = s.rowAt(@intCast(row_index)) } else .{ .stored = try original.?.row(doc) };
+                    const doc: u32 = if (source) |s| try s.doc(@intCast(row_index)) else @intCast(row_index);
+                    const row: cv.BytesRow = if (source) |s| .{ .overlay = try s.rowAt(@intCast(row_index)) } else .{ .stored = try original.?.row(doc) };
                     var seen: std.StringHashMapUnmanaged(void) = .empty;
                     for (0..row.len()) |i| {
-                        var iterator = if (source != null) try column.?.jsonSourceIterator(@intCast(source_ordinal), @intCast(row_index), i) else json_codec.RowIterator{ .events = .{ .checked = try json_codec.Events.init(try row.at(i), field.def.json_options) } };
+                        var iterator = if (source != null) try column.?.jsonSourceIterator(allocator, @intCast(source_ordinal), @intCast(row_index), i) else json_codec.RowIterator{ .events = .{ .checked = try json_codec.Events.init(try row.at(allocator, i), field.def.json_options) } };
                         while (try iterator.next()) |entry| {
                             for (paths, 0..) |path, path_id| {
                                 try execution_mod.charge(1 + @min(path.len, entry.path.len));
@@ -760,7 +912,7 @@ pub const View = struct {
                 var actual: u64 = 0;
                 for (0..index.terms) |i| {
                     try execution_mod.charge(1);
-                    actual += index.term(@intCast(i)).count();
+                    actual += (try index.termSpan(@intCast(i))).doc_count;
                 }
                 if (actual != expected) return error.CorruptFile;
             };
@@ -768,8 +920,8 @@ pub const View = struct {
     }
     pub fn deinit(self: *View) void {
         for (self.fields) |*field| {
-            field.base_map.destroy();
-            if (field.delta_map) |*m| m.destroy();
+            field.base_file.close();
+            if (field.delta_file) |*df| df.close();
         }
         self.allocator.free(self.fields);
         self.fields = &.{};
@@ -845,19 +997,19 @@ fn verifyNumericField(field: *const Field, segment: anytype) !struct { complete_
         const rows = if (source) |s| s.rows else segment.meta.num_docs;
         for (0..rows) |row_index| {
             try execution_mod.charge(1);
-            const doc: u32 = if (source) |s| s.doc(@intCast(row_index)) else @intCast(row_index);
-            const row: cv.NumericRow = if (source) |s| .{ .overlay = s.rowAt(@intCast(row_index)) } else try cursor.row(doc);
+            const doc: u32 = if (source) |s| try s.doc(@intCast(row_index)) else @intCast(row_index);
+            const row: cv.NumericRow = if (source) |s| .{ .overlay = try s.rowAt(@intCast(row_index)) } else try cursor.row(doc);
             if (rows != segment.meta.num_docs or doc != row_index or row.len() != 1) complete_scalar = false;
             for (0..row.len()) |i| {
                 try execution_mod.charge(1);
                 if (ordinal >= tree.count) return error.CorruptFile;
-                const point = tree.pointOrdinal(ordinal);
+                const point = try tree.pointOrdinalValue(ordinal);
                 const value = try row.at(i);
                 if (previous) |last| if (value < last) {
                     ordered = false;
                 };
                 previous = value;
-                if (point.doc != doc or !std.mem.eql(u8, point.value, &numericKey(value))) return error.CorruptFile;
+                if (point.doc != doc or !std.mem.eql(u8, point.slice(), &numericKey(value))) return error.CorruptFile;
                 ordinal += 1;
             }
         }
@@ -867,7 +1019,7 @@ fn verifyNumericField(field: *const Field, segment: anytype) !struct { complete_
 }
 
 const Span = struct { begin: u32, end: u32 };
-fn span(reader: Reader, path: u16, low: Bound, high: Bound) execution_mod.Error!Span {
+fn span(reader: Reader, path: u16, low: Bound, high: Bound) (execution_mod.Error || error{CorruptFile})!Span {
     const begin = try reader.lower(path, low.key orelse &.{}, low.inclusive);
     const end = if (high.key) |key| try reader.lower(path, key, !high.inclusive) else if (path < std.math.maxInt(u16)) try reader.lower(path + 1, &.{}, true) else reader.terms;
     return .{ .begin = begin, .end = @max(begin, end) };
@@ -878,7 +1030,7 @@ fn candidates(a: A, field: Field, path: u16, low: Bound, high: Bound) !?[]const 
         const range = try span(r, path, low, high);
         for (range.begin..range.end) |i| {
             try execution_mod.charge(1);
-            upper +|= r.term(@intCast(i)).count();
+            upper +|= (try r.termSpan(@intCast(i))).doc_count;
         }
     };
     // Overestimates (including shadowed/deleted docs) are safe. Broad predicates stream.
@@ -888,12 +1040,29 @@ fn candidates(a: A, field: Field, path: u16, low: Bound, high: Bound) !?[]const 
     for ([_]?Reader{ field.base, field.delta }, 0..) |maybe, source| if (maybe) |r| {
         const range = try span(r, path, low, high);
         for (range.begin..range.end) |i| {
-            const term = r.term(@intCast(i));
-            for (0..term.count()) |j| {
-                try execution_mod.charge(1);
-                const doc = f.getU32(term.docs, j * 4);
-                if (source == 0) if (field.shadows) |shadow| if (shadow.find(doc) != null) continue;
-                try ids.append(a, doc);
+            const term = try r.termSpan(@intCast(i));
+            if (r.sliceBytes()) |img| {
+                const docs_off: usize = @intCast(term.docs_off);
+                for (0..term.doc_count) |j| {
+                    try execution_mod.charge(1);
+                    const doc = f.getU32(img, docs_off + j * 4);
+                    if (source == 0) if (field.shadows) |shadow| if ((try shadow.findOrdinal(doc)) != null) continue;
+                    try ids.append(a, doc);
+                }
+            } else {
+                var j: usize = 0;
+                var doc_buf: [256 * 4]u8 = undefined;
+                while (j < term.doc_count) {
+                    const batch: usize = @min(@as(usize, 256), term.doc_count - j);
+                    try r.source.readExact(term.docs_off + @as(u64, j) * 4, doc_buf[0 .. batch * 4]);
+                    for (0..batch) |bi| {
+                        try execution_mod.charge(1);
+                        const doc = f.getU32(&doc_buf, bi * 4);
+                        if (source == 0) if (field.shadows) |shadow| if ((try shadow.findOrdinal(doc)) != null) continue;
+                        try ids.append(a, doc);
+                    }
+                    j += batch;
+                }
             }
         }
     };
@@ -928,7 +1097,7 @@ fn materializeNumericCandidates(a: A, plan: NumericPlan) !NumericCandidates {
         field: u16,
         pub fn visit(self: *@This(), doc: u32) !void {
             if (doc >= self.docs) return error.CorruptFile;
-            if (self.shadow) |shadow| if (shadow.find(doc) != null) return;
+            if (self.shadow) |shadow| if ((try shadow.findOrdinal(doc)) != null) return;
             if (self.ram) |memory| if (memory.row(self.field, doc) != null) return;
             try self.add(doc);
         }
@@ -1196,9 +1365,9 @@ test "numeric candidate bitmap preserves shadowed duplicate ranges DF and bounde
     const field = Field{
         .id = 0,
         .def = .{ .name = "numbers", .type = .u64, .filter_index = true, .multi_valued = true },
-        .base_map = undefined,
-        .base = .{ .image = &.{}, .field = 0, .docs = docs, .json = false, .terms = 0, .table = 0, .tree = try tree_mod.Reader.init(base_image) },
-        .delta = .{ .image = &.{}, .field = 0, .docs = docs, .json = false, .terms = 0, .table = 0, .tree = try tree_mod.Reader.init(delta_image) },
+        .base_file = .{},
+        .base = .{ .field = 0, .docs = docs, .json = false, .terms = 0, .table = 0, .tree = try tree_mod.Reader.init(base_image) },
+        .delta = .{ .field = 0, .docs = docs, .json = false, .terms = 0, .table = 0, .tree = try tree_mod.Reader.init(delta_image) },
         .shadows = try cd.Reader.init(changes.items),
     };
     const Trial = struct {
@@ -1283,7 +1452,7 @@ pub const QueryView = struct {
             } else {
                 const entry = dirty.?;
                 if (at < old.len and old[at] == entry.doc) at += 1;
-                if (try json_mod.matchesRow(cv.JsonRow{ .prepared = entry.row }, prepared)) try ids.append(a, entry.doc);
+                if (try json_mod.matchesRow(a, cv.JsonRow{ .prepared = entry.row }, prepared)) try ids.append(a, entry.doc);
                 dirty = it.next();
             }
         }

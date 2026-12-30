@@ -7,6 +7,8 @@ const datetime_mod = @import("../time/datetime.zig");
 const geo_mod = @import("../spatial/geo.zig");
 const shape_mod = @import("../spatial/shape.zig");
 const fields_mod = @import("../json/fields.zig");
+const json_codec = @import("../json/codec.zig");
+const byte_io = @import("../storage/io.zig");
 
 // Test-only module dependencies.
 const lib_mod = @import("../root.zig");
@@ -144,6 +146,25 @@ pub fn validateSearchColumn(def: schema_mod.FieldDef, bytes: []const u8) !void {
     if (def.type != .json) return validate(def, bytes);
     const source = try fields_mod.validateEvents(def.json_options, bytes);
     if (!def.stored and source == null) return error.CorruptFile;
+}
+pub fn validateSpan(def: schema_mod.FieldDef, source: byte_io.ByteSource, offset: u64, len: u64) !void {
+    if (source.sliceOrNull()) |img| {
+        const start = std.math.cast(usize, offset) orelse return error.CorruptFile;
+        const n = std.math.cast(usize, len) orelse return error.CorruptFile;
+        if (start > img.len or n > img.len - start) return error.CorruptFile;
+        return validate(def, img[start .. start + n]);
+    }
+    if (def.type == .geo_shape) return shape_mod.validateSource(source, offset, len, .{});
+    if (def.type == .json) return error.CorruptFile;
+    if (len > 128) return error.CorruptFile;
+    const n: usize = @intCast(len);
+    var buf: [128]u8 = undefined;
+    try source.readExact(offset, buf[0..n]);
+    return validate(def, buf[0..n]);
+}
+pub fn validateSearchColumnSpan(def: schema_mod.FieldDef, source: byte_io.ByteSource, offset: u64, len: u64) !void {
+    if (def.type != .json) return validateSpan(def, source, offset, len);
+    return json_codec.validateSourceEvents(source, offset, len, def.json_options, !def.stored);
 }
 pub fn validate(def: schema_mod.FieldDef, bytes: []const u8) !void {
     if (def.type == .geo_shape) return shape_mod.validate(bytes, .{});

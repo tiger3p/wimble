@@ -42,6 +42,7 @@ pub const magic_column: u32 = 0x57434f4c;
 // ---------------------------------------------------------------------------
 
 pub const column_block_len: usize = 128;
+pub const max_encoded_block_bytes: usize = 9 + column_block_len * 8;
 
 /// 한 블록 패킹. LSB 우선 비트 스트림으로 값-min을 인코딩 (8개 단위 워드 패킹).
 fn packColumnBlock(list: *std.ArrayList(u8), gpa: Allocator, vals: []const u64) Error!void {
@@ -348,6 +349,7 @@ pub const ColumnStreamWriter = struct {
 };
 
 pub const ColumnReader = struct {
+    source: io.ByteSource = .{ .slice = &.{} },
     image: []const u8,
     num_cols: u16,
     // Borrowed from Indexed. Empty for the original allocation-free reader.
@@ -392,6 +394,7 @@ pub const ColumnReader = struct {
         const summaries = try allocator.alloc(Summary, self.num_cols);
         errdefer allocator.free(summaries);
         var values: [column_block_len]u64 = undefined;
+        var window: [16 * 1024]u8 = undefined;
         for (0..self.num_cols) |col| {
             const info = try self.columnInfo(@intCast(col));
             // The segment's schema/column cross-check follows this call.
@@ -402,21 +405,57 @@ pub const ColumnReader = struct {
             summaries[col] = .{};
             const end = try self.colEnd(@intCast(col));
             var pos = (try self.colOffset(@intCast(col))) + 10;
-            for (offsets[starts[col]..starts[col + 1]], 0..) |*offset, block| {
-                const n = @min(column_block_len, info.num_values - block * column_block_len);
-                try execution_mod.charge(n);
-                offset.* = pos;
-                pos = try unpackColumnBlock(self.image[0..end], pos, n, &values);
-                // Reduction is additional open work, separately charged
-                // from the existing decode/validation of these same rows.
-                try execution_mod.charge(n);
-                for (values[0..n], 0..) |value, local| {
-                    const doc = block * column_block_len + local;
-                    if (bits[doc / 8] & (@as(u8, 1) << @as(u3, @intCast(doc % 8))) == 0) continue;
-                    summaries[col].minimum = @min(summaries[col].minimum, value);
-                    summaries[col].maximum = @max(summaries[col].maximum, value);
-                    summaries[col].present_count += 1;
-                }
+            switch (self.source) {
+                .slice => |img| {
+                    for (offsets[starts[col]..starts[col + 1]], 0..) |*offset, block| {
+                        const n = @min(column_block_len, info.num_values - block * column_block_len);
+                        try execution_mod.charge(n);
+                        offset.* = pos;
+                        pos = try unpackColumnBlock(img[0..end], pos, n, &values);
+                        try execution_mod.charge(n);
+                        for (values[0..n], 0..) |value, local| {
+                            const doc = block * column_block_len + local;
+                            if (bits[doc / 8] & (@as(u8, 1) << @as(u3, @intCast(doc % 8))) == 0) continue;
+                            summaries[col].minimum = @min(summaries[col].minimum, value);
+                            summaries[col].maximum = @max(summaries[col].maximum, value);
+                            summaries[col].present_count += 1;
+                        }
+                    }
+                },
+                .file => |pf| {
+                    var win_file_off: usize = pos;
+                    var win_off: usize = 0;
+                    var win_len: usize = 0;
+                    for (offsets[starts[col]..starts[col + 1]], 0..) |*offset, block| {
+                        const n = @min(column_block_len, info.num_values - block * column_block_len);
+                        try execution_mod.charge(n);
+                        offset.* = pos;
+                        const unread_file = end -| win_file_off;
+                        if (win_len - win_off < max_encoded_block_bytes and unread_file > 0) {
+                            const rem = win_len - win_off;
+                            if (rem != 0 and win_off != 0) @memmove(window[0..rem], window[win_off..win_len]);
+                            win_off = 0;
+                            win_len = rem;
+                            const fetch: usize = @min(window.len - win_len, end - win_file_off);
+                            if (fetch != 0) {
+                                try pf.readExact(win_file_off, window[win_len .. win_len + fetch]);
+                                win_len += fetch;
+                                win_file_off += fetch;
+                            }
+                        }
+                        const next_off = try unpackColumnBlock(window[0..win_len], win_off, n, &values);
+                        pos += next_off - win_off;
+                        win_off = next_off;
+                        try execution_mod.charge(n);
+                        for (values[0..n], 0..) |value, local| {
+                            const doc = block * column_block_len + local;
+                            if (bits[doc / 8] & (@as(u8, 1) << @as(u3, @intCast(doc % 8))) == 0) continue;
+                            summaries[col].minimum = @min(summaries[col].minimum, value);
+                            summaries[col].maximum = @max(summaries[col].maximum, value);
+                            summaries[col].present_count += 1;
+                        }
+                    }
+                },
             }
             if (pos != end) return error.CorruptFile;
         }
@@ -428,50 +467,109 @@ pub const ColumnReader = struct {
     }
 
     pub fn init(image: []const u8) Error!ColumnReader {
-        _ = try verifyHeader(image, magic_column);
-        if (image.len < 8) return error.CorruptFile;
-        const footer_off: usize = @intCast(getU64(image, image.len - 8));
-        if (footer_off > image.len or image.len - footer_off < 2) return error.CorruptFile;
-        const n = getU16(image, footer_off);
-        if (footer_off + 2 + @as(usize, n) * 8 + 8 != image.len) return error.CorruptFile;
-        const hdr_n = getU16(image, try verifyHeader(image, magic_column));
-        if (hdr_n != n) return error.CorruptFile;
-        if (footer_off < 8) return error.CorruptFile;
+        return initSource(.fromSlice(image));
+    }
+
+    pub fn initSource(source: io.ByteSource) Error!ColumnReader {
+        if (source == .slice) {
+            const image = source.slice;
+            _ = try verifyHeader(image, magic_column);
+            if (image.len < 8) return error.CorruptFile;
+            const footer_off: usize = @intCast(getU64(image, image.len - 8));
+            if (footer_off > image.len or image.len - footer_off < 2) return error.CorruptFile;
+            const n = getU16(image, footer_off);
+            if (footer_off + 2 + @as(usize, n) * 8 + 8 != image.len) return error.CorruptFile;
+            const hdr_n = getU16(image, try verifyHeader(image, magic_column));
+            if (hdr_n != n) return error.CorruptFile;
+            if (footer_off < 8) return error.CorruptFile;
+            var previous_field: ?u16 = null;
+            for (0..n) |i| {
+                const start = getU64(image, footer_off + 2 + i * 8);
+                const end = if (i + 1 < n) getU64(image, footer_off + 2 + (i + 1) * 8) else footer_off;
+                if (start < 8 or end > footer_off or start > end or end - start < 10) return error.CorruptFile;
+                if (i == 0 and start != 8) return error.CorruptFile;
+                const fid = getU16(image, @intCast(start));
+                if (previous_field) |prev| if (fid <= prev) return error.CorruptFile;
+                previous_field = fid;
+                const count = getU32(image, @as(usize, @intCast(start)) + 2);
+                const blocks = getU32(image, @as(usize, @intCast(start)) + 6);
+                if (blocks != (@as(u64, count) + column_block_len - 1) / column_block_len or blocks > (end - start - 10) / 9) return error.CorruptFile;
+                if (count == 0 and end - start != 10) return error.CorruptFile;
+            }
+            if (n == 0 and footer_off != 8) return error.CorruptFile;
+            return .{ .source = source, .image = image, .num_cols = n };
+        }
+        const total = std.math.cast(usize, source.len()) orelse return error.CorruptFile;
+        if (total < 18) return error.CorruptFile;
+        var hdr: [8]u8 = undefined;
+        try source.readExact(0, &hdr);
+        _ = try verifyHeader(hdr[0..6], magic_column);
+        const hdr_n = getU16(&hdr, 6);
+        const footer_off = std.math.cast(usize, try source.readU64(total - 8)) orelse return error.CorruptFile;
+        if (footer_off < 8 or footer_off > total or total - footer_off < 2) return error.CorruptFile;
+        const n = try source.readU16(footer_off);
+        if (hdr_n != n or footer_off + 2 + @as(usize, n) * 8 + 8 != total) return error.CorruptFile;
         var previous_field: ?u16 = null;
         for (0..n) |i| {
-            const start = getU64(image, footer_off + 2 + i * 8);
-            const end = if (i + 1 < n) getU64(image, footer_off + 2 + (i + 1) * 8) else footer_off;
+            const start = try source.readU64(footer_off + 2 + i * 8);
+            const end: u64 = if (i + 1 < n) try source.readU64(footer_off + 2 + (i + 1) * 8) else footer_off;
             if (start < 8 or end > footer_off or start > end or end - start < 10) return error.CorruptFile;
             if (i == 0 and start != 8) return error.CorruptFile;
-            const fid = getU16(image, @intCast(start));
+            var chdr: [10]u8 = undefined;
+            try source.readExact(start, &chdr);
+            const fid = getU16(&chdr, 0);
             if (previous_field) |prev| if (fid <= prev) return error.CorruptFile;
             previous_field = fid;
-            const count = getU32(image, @as(usize, @intCast(start)) + 2);
-            const blocks = getU32(image, @as(usize, @intCast(start)) + 6);
+            const count = getU32(&chdr, 2);
+            const blocks = getU32(&chdr, 6);
             if (blocks != (@as(u64, count) + column_block_len - 1) / column_block_len or blocks > (end - start - 10) / 9) return error.CorruptFile;
             if (count == 0 and end - start != 10) return error.CorruptFile;
         }
         if (n == 0 and footer_off != 8) return error.CorruptFile;
-        return .{ .image = image, .num_cols = n };
+        return .{ .source = source, .image = &.{}, .num_cols = n };
+    }
+
+    fn totalLen(self: *const ColumnReader) usize {
+        return switch (self.source) {
+            .slice => |s| if (s.len != 0) s.len else self.image.len,
+            .file => |f| @intCast(f.size),
+        };
     }
 
     fn colEnd(self: *const ColumnReader, col: u16) Error!usize {
         if (col >= self.num_cols) return error.CorruptFile;
-        const footer = getU64(self.image, self.image.len - 8);
-        return @intCast(if (col + 1 < self.num_cols) getU64(self.image, @as(usize, @intCast(footer)) + 2 + @as(usize, col + 1) * 8) else footer);
+        if (self.source == .file) {
+            const footer = try self.source.readU64(self.source.len() - 8);
+            return @intCast(if (col + 1 < self.num_cols) try self.source.readU64(footer + 2 + @as(u64, col + 1) * 8) else footer);
+        }
+        const img = if (self.source.slice.len != 0) self.source.slice else self.image;
+        const footer = getU64(img, img.len - 8);
+        return @intCast(if (col + 1 < self.num_cols) getU64(img, @as(usize, @intCast(footer)) + 2 + @as(usize, col + 1) * 8) else footer);
     }
 
     fn colOffset(self: *const ColumnReader, col: u16) Error!usize {
         if (col >= self.num_cols) return error.CorruptFile;
-        const footer_off: usize = @intCast(getU64(self.image, self.image.len - 8));
-        return @intCast(getU64(self.image, footer_off + 2 + @as(usize, col) * 8));
+        if (self.source == .file) {
+            const footer_off = try self.source.readU64(self.source.len() - 8);
+            return @intCast(try self.source.readU64(footer_off + 2 + @as(u64, col) * 8));
+        }
+        const img = if (self.source.slice.len != 0) self.source.slice else self.image;
+        const footer_off: usize = @intCast(getU64(img, img.len - 8));
+        return @intCast(getU64(img, footer_off + 2 + @as(usize, col) * 8));
     }
 
     /// 컬럼의 field_id와 값 개수.
     pub fn columnInfo(self: *const ColumnReader, col: u16) Error!struct { field_id: u16, num_values: u32 } {
         const off = try self.colOffset(col);
-        if (off > self.image.len or self.image.len - off < 8) return error.CorruptFile;
-        return .{ .field_id = getU16(self.image, off), .num_values = getU32(self.image, off + 2) };
+        const total = self.totalLen();
+        if (off > total or total - off < 8) return error.CorruptFile;
+        if (self.source == .file) {
+            var buf: [6]u8 = undefined;
+            try self.source.readExact(off, &buf);
+            return .{ .field_id = getU16(&buf, 0), .num_values = getU32(&buf, 2) };
+        }
+        const img = if (self.source.slice.len != 0) self.source.slice else self.image;
+        return .{ .field_id = getU16(img, off), .num_values = getU32(img, off + 2) };
     }
 
     pub fn columnForField(self: *const ColumnReader, field_id: u16) Error!?u16 {
@@ -490,9 +588,17 @@ pub const ColumnReader = struct {
             const info = try self.columnInfo(col);
             if (doc >= info.num_values) return error.CorruptFile;
             const block = self.block_starts[col] + doc / column_block_len;
+            const start = self.block_offsets[block];
             const end = if (block + 1 < self.block_starts[col + 1]) self.block_offsets[block + 1] else try self.colEnd(col);
             const n = @min(column_block_len, info.num_values - doc / column_block_len * column_block_len);
-            return columnValue(self.image[self.block_offsets[block]..end], n, doc % column_block_len);
+            if (self.source == .file) {
+                if (start > end or end - start > max_encoded_block_bytes) return error.CorruptFile;
+                var blk_buf: [max_encoded_block_bytes]u8 = undefined;
+                try self.source.readExact(start, blk_buf[0 .. end - start]);
+                return columnValue(blk_buf[0 .. end - start], n, doc % column_block_len);
+            }
+            const img = if (self.source.slice.len != 0) self.source.slice else self.image;
+            return columnValue(img[start..end], n, doc % column_block_len);
         }
         var reader = try self.cursor(col);
         return try reader.get(doc);
@@ -502,6 +608,7 @@ pub const ColumnReader = struct {
     /// unindexed sequential readers decode blocks to discover their boundaries.
     pub const Cursor = struct {
         image: []const u8,
+        paged: ?io.PagedFile = null,
         first: usize,
         next: usize,
         num_values: u32,
@@ -515,6 +622,10 @@ pub const ColumnReader = struct {
 
         pub const Bounds = struct { first_doc: u32, next_doc: u32, minimum: u64, maximum: u64 };
 
+        fn limitLen(self: *const Cursor) usize {
+            return if (self.paged) |pf| @intCast(pf.size) else self.image.len;
+        }
+
         /// The immutable offset index was validated against every decoded value
         /// at open. The codec's min/width is a conservative range, not a count.
         pub fn bounds(self: *Cursor, doc: u32) Error!?Bounds {
@@ -523,14 +634,20 @@ pub const ColumnReader = struct {
             errdefer self.failed = true;
             const block = doc / column_block_len;
             if (block >= self.block_offsets.len) return error.CorruptFile;
+            const limit = self.limitLen();
             const start = self.block_offsets[block];
-            const end = if (block + 1 < self.block_offsets.len) self.block_offsets[block + 1] else self.image.len;
-            if (start > end or end > self.image.len or end - start < 9) return error.CorruptFile;
+            const end = if (block + 1 < self.block_offsets.len) self.block_offsets[block + 1] else limit;
+            if (start > end or end > limit or end - start < 9) return error.CorruptFile;
             const first: u32 = @intCast(block * column_block_len);
             const count: usize = @min(column_block_len, self.num_values - first);
-            const width = self.image[start + 8];
+            var hdr9: [9]u8 = undefined;
+            const hdr: []const u8 = if (self.paged) |pf| blk: {
+                try pf.readExact(start, &hdr9);
+                break :blk &hdr9;
+            } else self.image[start .. start + 9];
+            const width = hdr[8];
             if (width > 64 or 9 + (count * width + 7) / 8 != end - start) return error.CorruptFile;
-            const minimum = getU64(self.image, start);
+            const minimum = getU64(hdr, 0);
             const mask = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1;
             return .{ .first_doc = first, .next_doc = first + @as(u32, @intCast(count)), .minimum = minimum, .maximum = minimum +| mask };
         }
@@ -550,14 +667,24 @@ pub const ColumnReader = struct {
         // Keep boundary discovery and validation out of repeated cached reads.
         // Cache replacement remains solely this cursor's responsibility.
         noinline fn refill(self: *Cursor, doc: u32) Error!void {
+            const limit = self.limitLen();
             if (self.block_offsets.len != 0) {
                 const block = doc / column_block_len;
                 if (block >= self.block_offsets.len) return error.CorruptFile;
                 const start = self.block_offsets[block];
-                const end = if (block + 1 < self.block_offsets.len) self.block_offsets[block + 1] else self.image.len;
-                if (start > end or end > self.image.len) return error.CorruptFile;
+                const end = if (block + 1 < self.block_offsets.len) self.block_offsets[block + 1] else limit;
+                if (start > end or end > limit) return error.CorruptFile;
                 self.block_start = @intCast(block * column_block_len);
                 self.count = @min(column_block_len, self.num_values - self.block_start);
+                if (self.paged) |pf| {
+                    if (end - start > max_encoded_block_bytes) return error.CorruptFile;
+                    var blk_buf: [max_encoded_block_bytes]u8 = undefined;
+                    try pf.readExact(start, blk_buf[0 .. end - start]);
+                    _ = try PackedBlock.init(blk_buf[0 .. end - start], self.count);
+                    self.cache = .{ .decoded = undefined };
+                    _ = try unpackColumnBlock(blk_buf[0 .. end - start], 0, self.count, &self.cache.decoded);
+                    return;
+                }
                 self.cache = .{ .encoded = try PackedBlock.init(self.image[start..end], self.count) };
                 return;
             }
@@ -569,11 +696,30 @@ pub const ColumnReader = struct {
             while (self.count == 0 or doc - self.block_start >= self.count) {
                 self.block_start += self.count;
                 self.count = @min(column_block_len, self.num_values - self.block_start);
-                self.next = unpackColumnBlock(self.image, self.next, self.count, &self.cache.decoded) catch |err| {
-                    self.failed = true;
-                    return err;
-                };
-                if (self.block_start + self.count == self.num_values and self.next != self.image.len) {
+                self.cache = .{ .decoded = undefined };
+                if (self.paged) |pf| {
+                    if (self.next > limit) {
+                        self.failed = true;
+                        return error.CorruptFile;
+                    }
+                    const avail = @min(max_encoded_block_bytes, limit - self.next);
+                    var blk_buf: [max_encoded_block_bytes]u8 = undefined;
+                    pf.readExact(self.next, blk_buf[0..avail]) catch |err| {
+                        self.failed = true;
+                        return err;
+                    };
+                    const used = unpackColumnBlock(blk_buf[0..avail], 0, self.count, &self.cache.decoded) catch |err| {
+                        self.failed = true;
+                        return err;
+                    };
+                    self.next += used;
+                } else {
+                    self.next = unpackColumnBlock(self.image, self.next, self.count, &self.cache.decoded) catch |err| {
+                        self.failed = true;
+                        return err;
+                    };
+                }
+                if (self.block_start + self.count == self.num_values and self.next != limit) {
                     self.failed = true;
                     return error.CorruptFile;
                 }
@@ -583,14 +729,36 @@ pub const ColumnReader = struct {
 
     pub fn cursor(self: *const ColumnReader, col: u16) Error!Cursor {
         const off = try self.colOffset(col);
-        if (off > self.image.len or self.image.len - off < 10) return error.CorruptFile;
-        const num_values = getU32(self.image, off + 2);
-        if ((@as(u64, num_values) + column_block_len - 1) / column_block_len > (self.image.len - off - 10) / 9) return error.CorruptFile;
-        return .{ .image = self.image[0..try self.colEnd(col)], .first = off + 10, .next = off + 10, .num_values = num_values, .block_offsets = if (self.block_starts.len == 0) &.{} else self.block_offsets[self.block_starts[col]..self.block_starts[col + 1]], .summary = if (self.summaries.len == 0) null else &self.summaries[col] };
+        const total = self.totalLen();
+        if (off > total or total - off < 10) return error.CorruptFile;
+        const info = try self.columnInfo(col);
+        const num_values = info.num_values;
+        if ((@as(u64, num_values) + column_block_len - 1) / column_block_len > (total - off - 10) / 9) return error.CorruptFile;
+        const end = try self.colEnd(col);
+        if (self.source == .file) {
+            return .{
+                .image = &.{},
+                .paged = (try self.source.subSource(0, end)).file,
+                .first = off + 10,
+                .next = off + 10,
+                .num_values = num_values,
+                .block_offsets = if (self.block_starts.len == 0) &.{} else self.block_offsets[self.block_starts[col]..self.block_starts[col + 1]],
+                .summary = if (self.summaries.len == 0) null else &self.summaries[col],
+            };
+        }
+        const img = if (self.source.slice.len != 0) self.source.slice else self.image;
+        return .{
+            .image = img[0..end],
+            .first = off + 10,
+            .next = off + 10,
+            .num_values = num_values,
+            .block_offsets = if (self.block_starts.len == 0) &.{} else self.block_offsets[self.block_starts[col]..self.block_starts[col + 1]],
+            .summary = if (self.summaries.len == 0) null else &self.summaries[col],
+        };
     }
 };
 
-/// Owns both the mapped bytes and the index validated against those exact bytes.
+/// Owns both the backing reader and the index validated against those exact bytes.
 /// No constructor accepts a borrowed reader or a caller-built index. The segment
 /// must retain this owner for all of its request-local cursors.
 pub const MappedOwner = opaque {
@@ -603,19 +771,19 @@ pub const MappedOwner = opaque {
         return std.math.add(usize, @sizeOf(MappedStorage), try std.math.add(usize, starts, try std.math.add(usize, offsets, summaries)));
     }
     pub fn open(allocator: Allocator, dir: *directory.Directory, segment_id: []const u8, presence: presence_mod.Reader) !*MappedOwner {
-        var mapping = try dir.mapSegmentFile(segment_id, directory.ext_column);
-        errdefer mapping.destroy();
-        var indexed = try (try ColumnReader.init(mapping.bytes())).withBlockIndexAndPresence(allocator, presence);
+        var reader_handle = try dir.openBlockReader(segment_id, directory.ext_column);
+        errdefer reader_handle.close();
+        var indexed = try (try ColumnReader.initSource(reader_handle.byteSource())).withBlockIndexAndPresence(allocator, presence);
         errdefer indexed.deinit(allocator);
         const owned = try allocator.create(MappedStorage);
-        owned.* = .{ .mapping = mapping, .indexed = indexed };
+        owned.* = .{ .reader_handle = reader_handle, .indexed = indexed };
         return @ptrCast(owned);
     }
 
     pub fn deinit(self: *MappedOwner, allocator: Allocator) void {
         const owned: *MappedStorage = @ptrCast(@alignCast(self));
         owned.indexed.deinit(allocator);
-        owned.mapping.destroy();
+        owned.reader_handle.close();
         allocator.destroy(owned);
     }
 
@@ -625,18 +793,32 @@ pub const MappedOwner = opaque {
         return self.storage().indexed.reader;
     }
 
-    /// Bytes of the immutable column file owned by this handle.
-    pub fn integrityBytes(self: *const MappedOwner) []const u8 {
-        return self.storage().mapping.bytes();
+    /// Bytes of the immutable column file owned by this handle when memory-mapped.
+    pub fn integrityBytes(self: *const MappedOwner) ?[]const u8 {
+        return self.storage().reader_handle.slice();
+    }
+
+    pub fn isMapped(self: *const MappedOwner) bool {
+        return self.storage().reader_handle.isMapped();
     }
 
     pub fn cursor(self: *const MappedOwner, field_id: u16) Error!MappedCursor {
         const reader = &self.storage().indexed.reader;
         const col = (try reader.columnForField(field_id)) orelse return error.CorruptFile;
-        const off = try reader.colOffset(col);
+        const info = try reader.columnInfo(col);
+        const end = try reader.colEnd(col);
+        if (reader.source == .file) {
+            return .{
+                .image = &.{},
+                .paged = (try reader.source.subSource(0, end)).file,
+                .num_values = info.num_values,
+                .block_offsets = reader.block_offsets[reader.block_starts[col]..reader.block_starts[col + 1]],
+                .summary = &reader.summaries[col],
+            };
+        }
         return .{
-            .image = reader.image[0..try reader.colEnd(col)],
-            .num_values = getU32(reader.image, off + 2),
+            .image = reader.image[0..end],
+            .num_values = info.num_values,
             .block_offsets = reader.block_offsets[reader.block_starts[col]..reader.block_starts[col + 1]],
             .summary = &reader.summaries[col],
         };
@@ -648,7 +830,7 @@ pub const MappedOwner = opaque {
 };
 
 const MappedStorage = struct {
-    mapping: directory.MappedFile,
+    reader_handle: directory.BlockReader,
     indexed: ColumnReader.Indexed,
 };
 
@@ -657,6 +839,9 @@ const MappedStorage = struct {
 /// and mode tag never enter this path. This is not an external-mutation policy.
 pub const MappedCursor = struct {
     image: []const u8,
+    paged: ?io.PagedFile = null,
+    paged_payload_off: usize = 0,
+    paged_payload_end: usize = 0,
     num_values: u32,
     block_offsets: []const usize,
     summary: ?*const ColumnReader.Summary,
@@ -671,31 +856,131 @@ pub const MappedCursor = struct {
         if (self.failed or doc >= self.num_values) return error.CorruptFile;
         const first: u32 = @intCast(doc / column_block_len * column_block_len);
         const count = @min(column_block_len, self.num_values - first);
+        if (self.paged) |pf| {
+            const block = doc / column_block_len;
+            const start = self.block_offsets[block];
+            var hdr: [9]u8 = undefined;
+            pf.readExact(start, &hdr) catch |err| {
+                self.failed = true;
+                return err;
+            };
+            const width: u7 = @intCast(hdr[8]);
+            const minimum = getU64(&hdr, 0);
+            const mask = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1;
+            return .{ .first_doc = first, .next_doc = first + @as(u32, @intCast(count)), .minimum = minimum, .maximum = minimum +| mask };
+        }
         const encoded = self.frame(doc / column_block_len);
         return .{ .first_doc = first, .next_doc = first + @as(u32, @intCast(count)), .minimum = encoded.minimum, .maximum = encoded.minimum +| encoded.mask };
     }
 
     pub inline fn get(self: *MappedCursor, doc: u32) Error!u64 {
         if (self.failed or doc >= self.num_values) return error.CorruptFile;
+        if (self.paged != null) return self.getPaged(doc);
         if (self.count == 0 or doc < self.block_start or doc - self.block_start >= self.count) self.refill(doc);
         return self.cache.valueValidated(doc - self.block_start);
+    }
+
+    noinline fn getPaged(self: *MappedCursor, doc: u32) Error!u64 {
+        const pf = self.paged.?;
+        if (self.count == 0 or doc < self.block_start or doc - self.block_start >= self.count) {
+            const block = doc / column_block_len;
+            const start = self.block_offsets[block];
+            const end = if (block + 1 < self.block_offsets.len) self.block_offsets[block + 1] else @as(usize, @intCast(pf.size));
+            var hdr: [9]u8 = undefined;
+            pf.readExact(start, &hdr) catch |err| {
+                self.failed = true;
+                return err;
+            };
+            const width: u7 = @intCast(hdr[8]);
+            self.block_start = @intCast(block * column_block_len);
+            self.count = @min(column_block_len, self.num_values - self.block_start);
+            self.paged_payload_off = start + 9;
+            self.paged_payload_end = end;
+            self.cache = .{
+                .payload = &.{},
+                .minimum = getU64(&hdr, 0),
+                .width = width,
+                .mask = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1,
+            };
+        }
+        if (self.cache.width == 0) return self.cache.minimum;
+        const ordinal = doc - self.block_start;
+        const bit = @as(usize, ordinal) * @as(usize, self.cache.width);
+        const byte_pos = self.paged_payload_off + bit / 8;
+        const shift: u6 = @intCast(bit % 8);
+        const need: usize = @min(@as(usize, 9), self.paged_payload_end - byte_pos);
+        var tail: [9]u8 = undefined;
+        pf.readExact(byte_pos, tail[0..need]) catch |err| {
+            self.failed = true;
+            return err;
+        };
+        var raw: u64 = if (need >= 8)
+            std.mem.readInt(u64, tail[0..8], .little)
+        else switch (need) {
+            inline 1...7 => |n| std.mem.readInt(@Int(.unsigned, @as(u16, n) * 8), tail[0..n], .little),
+            else => unreachable,
+        };
+        raw >>= shift;
+        if (@as(u8, self.cache.width) + @as(u8, shift) > 64) {
+            raw |= @as(u64, tail[8]) << @as(u6, @intCast(64 - @as(u7, shift)));
+        }
+        return self.cache.minimum +% (raw & self.cache.mask);
+    }
+
+    noinline fn loadPagedBlock(self: *MappedCursor, pf: io.PagedFile, doc: u32, buf: *[max_encoded_block_bytes]u8) Error!PackedBlock {
+        const block = doc / column_block_len;
+        const start = self.block_offsets[block];
+        const end = if (block + 1 < self.block_offsets.len) self.block_offsets[block + 1] else @as(usize, @intCast(pf.size));
+        const len = end - start;
+        pf.readExact(start, buf[0..len]) catch |err| {
+            self.failed = true;
+            return err;
+        };
+        const encoded = PackedBlock.fromFramed(buf[0..len]);
+        self.block_start = @intCast(block * column_block_len);
+        self.count = @min(column_block_len, self.num_values - self.block_start);
+        self.paged_payload_off = start + 9;
+        self.paged_payload_end = end;
+        self.cache = .{ .payload = &.{}, .minimum = encoded.minimum, .width = encoded.width, .mask = encoded.mask };
+        return encoded;
     }
 
     /// Batch value read for a slice of document IDs (typically sorted ascending
     /// from a posting block). Groups consecutive rows inside each 128-doc physical
     /// column block so refill and width dispatch are amortized across the block.
     pub fn readValues(self: *MappedCursor, docs: []const u32, out: []u64) Error!void {
+        if (self.paged != null) return self.readValuesPaged(docs, out);
+        return self.readValuesImpl(false, docs, out);
+    }
+
+    noinline fn readValuesPaged(self: *MappedCursor, docs: []const u32, out: []u64) Error!void {
+        return self.readValuesImpl(true, docs, out);
+    }
+
+    inline fn readValuesImpl(self: *MappedCursor, comptime is_paged: bool, docs: []const u32, out: []u64) Error!void {
         std.debug.assert(docs.len == out.len);
         if (docs.len == 0) return;
         if (self.failed) return error.CorruptFile;
+        var paged_buf: if (is_paged) [max_encoded_block_bytes]u8 else void = undefined;
+        var paged_loaded_block: u32 = std.math.maxInt(u32);
+        var paged_encoded: PackedBlock = undefined;
         var i: usize = 0;
         while (i < docs.len) {
             const first_doc = docs[i];
             if (first_doc >= self.num_values) return error.CorruptFile;
-            if (self.count == 0 or first_doc < self.block_start or first_doc - self.block_start >= self.count) self.refill(first_doc);
+            const encoded: PackedBlock = if (is_paged) blk_p: {
+                const want_start: u32 = @intCast(first_doc / column_block_len * column_block_len);
+                if (paged_loaded_block != want_start) {
+                    paged_encoded = try self.loadPagedBlock(self.paged.?, first_doc, &paged_buf);
+                    paged_loaded_block = want_start;
+                }
+                break :blk_p paged_encoded;
+            } else blk_m: {
+                if (self.count == 0 or first_doc < self.block_start or first_doc - self.block_start >= self.count) self.refill(first_doc);
+                break :blk_m self.cache;
+            };
             const block_start = self.block_start;
             const block_count = self.count;
-            const encoded = self.cache;
             var end = i + 1;
             while (end < docs.len) : (end += 1) {
                 const d = docs[end];
@@ -740,18 +1025,56 @@ pub const MappedCursor = struct {
         comptime check_boolean: bool,
         consumer: anytype,
     ) anyerror!u128 {
+        if (self.paged != null) return self.refineDocsPaged(docs, live, low, high, check_boolean, consumer);
+        return self.refineDocsImpl(false, docs, live, low, high, check_boolean, consumer);
+    }
+
+    noinline fn refineDocsPaged(
+        self: *MappedCursor,
+        docs: []const u32,
+        live: u128,
+        low: u64,
+        high: u64,
+        comptime check_boolean: bool,
+        consumer: anytype,
+    ) anyerror!u128 {
+        return self.refineDocsImpl(true, docs, live, low, high, check_boolean, consumer);
+    }
+
+    inline fn refineDocsImpl(
+        self: *MappedCursor,
+        comptime is_paged: bool,
+        docs: []const u32,
+        live: u128,
+        low: u64,
+        high: u64,
+        comptime check_boolean: bool,
+        consumer: anytype,
+    ) anyerror!u128 {
         if (live == 0) return 0;
         if (self.failed) return error.CorruptFile;
+        var paged_buf: if (is_paged) [max_encoded_block_bytes]u8 else void = undefined;
+        var paged_loaded_block: u32 = std.math.maxInt(u32);
+        var paged_encoded: PackedBlock = undefined;
         var remaining = live;
         var matched: u128 = 0;
         while (remaining != 0) {
             const first_slot: usize = @ctz(remaining);
             const first_doc = docs[first_slot];
             if (first_doc >= self.num_values) return error.CorruptFile;
-            if (self.count == 0 or first_doc < self.block_start or first_doc - self.block_start >= self.count) self.refill(first_doc);
+            const encoded: PackedBlock = if (is_paged) blk_p: {
+                const want_start: u32 = @intCast(first_doc / column_block_len * column_block_len);
+                if (paged_loaded_block != want_start) {
+                    paged_encoded = try self.loadPagedBlock(self.paged.?, first_doc, &paged_buf);
+                    paged_loaded_block = want_start;
+                }
+                break :blk_p paged_encoded;
+            } else blk_m: {
+                if (self.count == 0 or first_doc < self.block_start or first_doc - self.block_start >= self.count) self.refill(first_doc);
+                break :blk_m self.cache;
+            };
             const block_start = self.block_start;
             const block_end = @as(u64, block_start) + self.count;
-            const encoded = self.cache;
             const block_min = encoded.minimum;
             const block_max = encoded.minimum +| encoded.mask;
             const all_out = !check_boolean and (block_min > high or block_max < low);
@@ -794,10 +1117,22 @@ pub const MappedCursor = struct {
     }
 
     fn refineMaskMode(self: *MappedCursor, first: u32, source: u64, consumer: anytype, comptime first_only: bool) anyerror!u64 {
+        if (self.paged != null) return self.refineMaskModePaged(first, source, consumer, first_only);
+        return self.refineMaskModeImpl(false, first, source, consumer, first_only);
+    }
+
+    noinline fn refineMaskModePaged(self: *MappedCursor, first: u32, source: u64, consumer: anytype, comptime first_only: bool) anyerror!u64 {
+        return self.refineMaskModeImpl(true, first, source, consumer, first_only);
+    }
+
+    inline fn refineMaskModeImpl(self: *MappedCursor, comptime is_paged: bool, first: u32, source: u64, consumer: anytype, comptime first_only: bool) anyerror!u64 {
         const Consumer = switch (@typeInfo(@TypeOf(consumer))) {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(consumer),
         };
+        var paged_buf: if (is_paged) [max_encoded_block_bytes]u8 else void = undefined;
+        var paged_loaded_block: u32 = std.math.maxInt(u32);
+        var paged_encoded: PackedBlock = undefined;
         var remaining = source;
         var matched: u64 = 0;
         while (remaining != 0) {
@@ -809,8 +1144,17 @@ pub const MappedCursor = struct {
             }
             // As in get(), caller bounds failures do not poison the cursor.
             if (self.failed or doc >= self.num_values) return error.CorruptFile;
-            if (self.count == 0 or doc < self.block_start or doc - self.block_start >= self.count) self.refill(doc);
-            const encoded = self.cache;
+            const encoded: PackedBlock = if (is_paged) blk_p: {
+                const want_start: u32 = @intCast(doc / column_block_len * column_block_len);
+                if (paged_loaded_block != want_start) {
+                    paged_encoded = try self.loadPagedBlock(self.paged.?, doc, &paged_buf);
+                    paged_loaded_block = want_start;
+                }
+                break :blk_p paged_encoded;
+            } else blk_m: {
+                if (self.count == 0 or doc < self.block_start or doc - self.block_start >= self.count) self.refill(doc);
+                break :blk_m self.cache;
+            };
             const block_first = self.block_start;
             const block_end = @as(u64, block_first) + self.count;
             const end: u7 = @intCast(@min(@as(u64, 64), block_end - first));

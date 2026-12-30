@@ -247,8 +247,8 @@ test "value checkpoint detaches input heap and survives descriptor roundtrip" {
     try std.testing.expectEqual(@as(u64, 11), try numbers.at(1));
     try std.testing.expectEqual(@as(usize, 0), (try reader.segments[0].numericRow(0, 1)).len());
     const tags = try reader.segments[0].stringRow(1, 0);
-    try std.testing.expectEqualStrings("new", try tags.at(0));
-    try std.testing.expectEqualStrings("tag", try tags.at(1));
+    try std.testing.expectEqualStrings("new", try tags.at(a, 0));
+    try std.testing.expectEqualStrings("tag", try tags.at(a, 1));
     const json = try std.json.Stringify.valueAlloc(a, result.descriptor(), .{});
     defer a.free(json);
     const decoded = try std.json.parseFromSlice(exporter.Descriptor, a, json, .{});

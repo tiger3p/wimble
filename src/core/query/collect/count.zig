@@ -367,8 +367,8 @@ const CountSetBuilder = struct {
                     if (self.segment.columns.fieldPtr(range.field)) |field| if (field.changes) |changes| {
                         for (0..changes.rows) |i| {
                             try execution_mod.charge(1);
-                            const doc = changes.doc(@intCast(i));
-                            if (changes.rowAt(@intCast(i)).len() != 0)
+                            const doc = try changes.doc(@intCast(i));
+                            if ((try changes.rowAt(@intCast(i))).len() != 0)
                                 bits[doc / 8] |= @as(u8, 1) << @as(u3, @intCast(doc % 8))
                             else
                                 bits[doc / 8] &= ~(@as(u8, 1) << @as(u3, @intCast(doc % 8)));

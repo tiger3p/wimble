@@ -331,7 +331,7 @@ test "RAM image replacement releases obsolete row without retaining parent image
     old.release();
     old_owned = false;
     try std.testing.expect(tracked.freed_bytes - before >= large.len);
-    try std.testing.expectEqualStrings("new", try next.get(.{ .segment = 0, .doc = 1 }, 2).?.row().value(0));
+    try std.testing.expectEqualStrings("new", try next.get(.{ .segment = 0, .doc = 1 }, 2).?.row().value(a, 0));
 }
 
 test "RAM image allocation failure keeps original roots and caller rows" {

@@ -223,7 +223,7 @@ pub const Value = union(enum) {
                 break :blk .{ .vector = parsed };
             },
             .geo_point => blk: {
-                const p = try std.json.parseFromSlice([2]f64, a, bytes, .{});
+                const p = std.json.parseFromSlice([2]f64, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGeo;
                 defer p.deinit();
                 const pt = geo.Point{ .lat = p.value[0], .lon = p.value[1] };
                 try geo.check(pt);
@@ -238,7 +238,7 @@ pub const Value = union(enum) {
                     else => unreachable,
                 };
                 if (def.dimensions == 0 or def.dimensions > 16) return error.InvalidPoint;
-                const p = try std.json.parseFromSlice([]const T, a, bytes, .{});
+                const p = std.json.parseFromSlice([]const T, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidPoint;
                 defer p.deinit();
                 if (p.value.len != def.dimensions) return error.InvalidPoint;
                 if (tag == .point) for (p.value) |axis| if (!std.math.isFinite(axis)) return error.InvalidPoint;
@@ -269,12 +269,17 @@ test "ZS-363 Value.fromColumn, Value.stored, and Value.fromStored validate bound
     defer a.free(md);
     try std.testing.expectEqualStrings("[[1,2],[3,4]]", md);
 
-    // Value.fromStored validates geo/point invariants and leaks zero memory on GPA allocator.
+    // Value.fromStored validates geo/point invariants, normalizes syntax errors to domain errors, and leaks zero memory on GPA allocator.
     try std.testing.expectError(error.InvalidGeo, Value.fromStored(a, geo_def, "[91.0, 0.0]"));
+    try std.testing.expectError(error.InvalidGeo, Value.fromStored(a, geo_def, "{\"lat\":37.5,\"lon\":127.0}"));
+    try std.testing.expectError(error.InvalidGeo, Value.fromStored(a, geo_def, "[37.5]"));
     const gp = try Value.fromStored(a, geo_def, "[37.5, 127.0]");
     try std.testing.expectEqual(@as(f64, 37.5), gp.geo_point.lat);
     try std.testing.expectError(error.InvalidPoint, Value.fromStored(a, pt_def, "[1.0]"));
+    try std.testing.expectError(error.InvalidPoint, Value.fromStored(a, pt_def, "{\"x\":1.0}"));
     try std.testing.expectError(error.InvalidPoint, Value.fromStored(a, pt_def, "[1e500, 1.0]"));
+    try std.testing.expectError(error.InvalidCharacter, Value.fromStored(a, .{ .name = "n", .type = .u64 }, "not-a-number"));
+    try std.testing.expectError(error.Overflow, Value.fromStored(a, .{ .name = "n", .type = .u64 }, "-1"));
     const pt = try Value.fromStored(a, pt_def, "[1.5, -2.5]");
     defer a.free(pt.point);
     try std.testing.expectEqualSlices(f64, &.{ 1.5, -2.5 }, pt.point);

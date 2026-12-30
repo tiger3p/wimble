@@ -86,7 +86,7 @@ pub const NativeBase = opaque {
 
     pub fn vectorPresent(self: *const NativeBase, ordinal: u32, field_id: u16, doc: u32) bool {
         const segments = self.data().segments;
-        return ordinal < segments.len and doc < segments[ordinal].meta.num_docs and segments[ordinal].present(field_id, doc);
+        return ordinal < segments.len and doc < segments[ordinal].meta.num_docs and @import("../../values/presence.zig").contains(segments[ordinal].vectorPresence(field_id), doc);
     }
 
     /// A new owning reader view; no file open, schema clone or segment copy.

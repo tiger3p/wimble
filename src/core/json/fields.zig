@@ -60,9 +60,9 @@ pub fn matches(p: Predicate, v: Value) bool {
 
 /// Shared flattened-path predicate for checked file rows and prepared RAM rows.
 /// Consume the selected value completely, preserving checked-tail failures.
-pub fn matchesRow(row: anytype, query: Query) !bool {
+pub fn matchesRow(a: A, row: anytype, query: Query) !bool {
     for (0..row.len()) |i| {
-        var it = codec.RowIterator{ .events = try row.events(i) };
+        var it = codec.RowIterator{ .events = try row.events(a, i) };
         var matched = false;
         while (try it.next()) |entry| {
             if (std.mem.eql(u8, entry.path, query.encoded_path) and matches(query.predicate, entry.value)) matched = true;
@@ -434,7 +434,7 @@ fn readOwnedInner(a: A, storage: *std.heap.ArenaAllocator, allocator: A, budget:
     const encoded = try encodePath(allocator, canonical);
     var values: std.ArrayList(Value) = .empty;
     if (row) |r| for (0..r.len()) |i| {
-        var it = if (@hasDecl(@TypeOf(r), "jsonIterator")) try r.jsonIterator(i) else try Iterator.init(try r.at(i), json_options);
+        var it = if (@hasDecl(@TypeOf(r), "jsonIterator")) try r.jsonIterator(allocator, i) else try Iterator.init(try r.at(allocator, i), json_options);
         while (try it.next()) |entry| {
             if (!std.mem.eql(u8, encoded, entry.path)) continue;
             if (values.items.len == options.max_values) return error.QueryTooComplex;

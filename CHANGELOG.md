@@ -2,6 +2,17 @@
 
 All notable changes to Wimble are documented in this file.
 
+## [0.2.1] - 2026-12-30
+
+### Added
+- **Complete zero-`mmap` column, overlay, and filter-index paging (`Directory.paged_blocks`)**: Extended `BlockReader` / `ByteSource` positional streaming across `.column`, `.numlist`, `.bincol` (including embedded `WMP1` spatial KD-trees and `ZGS1` GeoShapes), `.strcol`, copy-on-write column delta/replacement overlays (`cv.<fid>.<stamp>`), and payload filter indexes (`fi.<fid>`, `cv.<fid>.<stamp>.fi`), with exact `SegmentReader.openHeapBound` accounting under `paged_blocks`. Every non-vector disk file in Wimble now opens, queries, sorts, aggregates, exports COW checkpoints, and merges with `0` bytes of `mmap` when `Directory.paged_blocks` is enabled.
+
+### Changed
+- **Hot-path `comptime` specialization and hardware CRC-32**: `MappedCursor` (`readValues`, `refineDocs`, `refineMask`) and spatial KD-tree traversal (`visitDocs`, `visit`, `countNode`, `validateNode`) specialize at comptime on `is_paged` and hoist scratch buffers out of recursive frames, while `ByteSource.crc32Range` and `token_offsets.Reader` use hardware-accelerated `checksum.Crc32` (ARMv8 CRC / x86 PCLMUL). Plaintext zero-copy `mmap` / `.ram` execution keeps zero stack-frame or branch regression.
+
+### Fixed
+- **`Value.fromStored` error normalization**: Malformed `.geo_point` and `.point`/`.i64_point`/`.u64_point` inputs now return domain errors (`error.InvalidGeo`, `error.InvalidPoint`) instead of raw `std.json` parser tags, while preserving `error.OutOfMemory`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

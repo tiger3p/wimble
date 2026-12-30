@@ -726,7 +726,7 @@ pub const IndexReader = struct {
             var stored_at: usize = 0;
             var stored_ordinal: usize = 0;
             for (result, 0..) |*out, i| {
-                const bytes = try row.at(i);
+                const bytes = try row.at(arena, i);
                 if (def.type == .json) {
                     try typed_values_mod.validate(def, bytes);
                     const raw = try json_fields_mod.source(bytes, def.json_options) orelse blk: {
@@ -756,7 +756,12 @@ pub const IndexReader = struct {
         try self.requireStringValues(fid);
         const row = try seg.stringRow(fid, hit.doc_id);
         const result = try arena.alloc(public.Field, row.len());
-        for (result, 0..) |*out, i| out.* = .{ .field = fid, .value = .{ .string = try arena.dupe(u8, try row.at(i)) } };
+        for (result, 0..) |*out, i| {
+            const vlen = try row.byteLen(i);
+            const buf = try arena.alloc(u8, vlen);
+            _ = try row.readInto(i, buf);
+            out.* = .{ .field = fid, .value = .{ .string = buf } };
+        }
         return result;
     }
     /// Original stored input, allocated in arena. Partial column/vector updates
@@ -1274,15 +1279,25 @@ pub const IndexReader = struct {
         const row = try seg.binaryRow(fid, address.doc_id);
         if (row.len() > options.max_values or row.len() > options.max_bytes / @sizeOf([]u8)) return error.QueryTooComplex;
         var remaining = options.max_bytes - row.len() * @sizeOf([]u8);
+        const is_paged = switch (row) {
+            .stored => |v| v.paged != null,
+            .overlay => |v| v.paged != null,
+            else => false,
+        };
         for (0..row.len()) |i| {
-            const value = try row.at(i);
-            // Set.open proves JSON event decoding, not source syntax. Returning
-            // the complete image requires validating both regions here.
-            try typed_values_mod.validate(def, value);
-            if (value.len > remaining) return error.QueryTooComplex;
-            remaining -= value.len;
+            const vlen = try row.byteLen(i);
+            if (!is_paged) {
+                try typed_values_mod.validate(def, try row.at(allocator, i));
+            }
+            if (vlen > remaining) return error.QueryTooComplex;
+            remaining -= vlen;
         }
-        return binary_mod.OwnedValues.copyRow(allocator, row);
+        var copied = try binary_mod.OwnedValues.copyRow(allocator, row);
+        errdefer copied.deinit();
+        if (is_paged) {
+            for (copied.items) |value| try typed_values_mod.validate(def, value);
+        }
+        return copied;
     }
 
     /// Owned typed JSON leaves at a dynamic path. Missing/null/deleted -> empty.
@@ -1336,8 +1351,12 @@ pub const IndexReader = struct {
         if (seg.isDeleted(address.doc_id)) return null;
         const row = try seg.stringRow(field, address.doc_id);
         if (row.len() > 1) return error.MultiValuedField;
-        const value = (try row.select(.min)) orelse return null;
-        return try allocator.dupe(u8, value);
+        if (row.len() == 0) return null;
+        const vlen = try row.byteLen(0);
+        const out = try allocator.alloc(u8, vlen);
+        errdefer allocator.free(out);
+        _ = try row.readInto(0, out);
+        return out;
     }
     /// Returns independently owned sorted unique values. Empty means absent/deleted.
     pub fn stringValues(self: *const IndexReader, allocator: Allocator, address: explanation.Address, field: u16, options: strings_mod.ReadOptions) !strings_mod.Values {
@@ -1351,9 +1370,9 @@ pub const IndexReader = struct {
         if (ords.len() > options.max_values or ords.len() > options.max_bytes / @sizeOf([]u8)) return error.QueryTooComplex;
         var remaining = options.max_bytes - ords.len() * @sizeOf([]u8);
         for (0..ords.len()) |i| {
-            const text = try ords.at(i);
-            if (text.len > remaining) return error.QueryTooComplex;
-            remaining -= text.len;
+            const tlen = try ords.byteLen(i);
+            if (tlen > remaining) return error.QueryTooComplex;
+            remaining -= tlen;
         }
         return strings_mod.Values.copyRow(allocator, ords);
     }

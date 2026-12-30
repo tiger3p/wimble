@@ -951,18 +951,18 @@ pub const TermDictReader = struct {
         const num_sections = getU16(&ns_buf, 0);
         if (footer_off + 2 + @as(usize, num_sections) * 8 + 8 != size) return error.CorruptFile;
         if (num_sections == 0 and footer_off != 6) return error.CorruptFile;
-        const sec_offs_bytes = gpa.alloc(u8, @as(usize, num_sections) * 8) catch return error.OutOfMemory;
-        defer gpa.free(sec_offs_bytes);
-        if (sec_offs_bytes.len != 0) try pf.readExact(footer_off + 2, sec_offs_bytes);
 
         const sections = gpa.alloc(SectionMeta, num_sections) catch return error.OutOfMemory;
         errdefer gpa.free(sections);
         var i: usize = 0;
         errdefer for (sections[0..i]) |section| gpa.free(section.first.routes);
         while (i < num_sections) : (i += 1) {
-            const sec_off = std.math.cast(usize, getU64(sec_offs_bytes, i * 8)) orelse return error.CorruptFile;
+            var pair_buf: [16]u8 = undefined;
+            const pair_want: usize = if (i + 1 < num_sections) 16 else 8;
+            try pf.readExact(footer_off + 2 + i * 8, pair_buf[0..pair_want]);
+            const sec_off = std.math.cast(usize, getU64(&pair_buf, 0)) orelse return error.CorruptFile;
             const sec_end: usize = if (i + 1 < num_sections)
-                (std.math.cast(usize, getU64(sec_offs_bytes, (i + 1) * 8)) orelse return error.CorruptFile)
+                (std.math.cast(usize, getU64(&pair_buf, 8)) orelse return error.CorruptFile)
             else
                 footer_off;
             if (sec_off < 6 or sec_end > footer_off or sec_off > sec_end or sec_end - sec_off < 14) return error.CorruptFile;

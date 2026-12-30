@@ -298,8 +298,8 @@ test "RAM snapshot query uses current values and liveness without changing nativ
     try std.testing.expectEqual(@as(u128, 9126), numeric.sum.unsigned);
     const sorted = try current.searchSorted(arena, all, .{ .field = 0, .desc = true }, 1);
     try std.testing.expectEqual(@as(u32, 1), sorted[0].doc_id);
-    try std.testing.expectEqualStrings("new", try (try current.segments[0].stringRow(1, 1)).at(0));
-    try std.testing.expectEqualStrings("old", try (try original.segments[0].stringRow(1, 1)).at(0));
+    try std.testing.expectEqualStrings("new", try (try current.segments[0].stringRow(1, 1)).at(arena, 0));
+    try std.testing.expectEqualStrings("old", try (try original.segments[0].stringRow(1, 1)).at(arena, 0));
     const lexical = search_mod.Query{ .root = .{ .term = .{ .field = 2, .term = "alpha" } } };
     const hits = try current.search(arena, lexical, 130);
     try std.testing.expectEqual(@as(usize, 127), hits.len);

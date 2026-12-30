@@ -88,10 +88,10 @@ pub const PreparedTieOrder = opaque {
         }
         return kind.kind;
     }
-    fn physicalKey(segment: anytype, field: u16, kind: values.Kind, doc: u32) ![]const u8 {
+    fn physicalKeyRow(segment: anytype, field: u16, kind: values.Kind, doc: u32) !@import("../../values/view.zig").BytesRow {
         const row = if (kind == .string) try segment.stringRow(field, doc) else try segment.binaryRow(field, doc);
         if (row.len() != 1) return error.InvalidTieOrder;
-        return row.at(0);
+        return row;
     }
     /// Immutable native key proof. All physical addresses are covered so the
     /// same backing can serve snapshots with different liveness. RAM overrides
@@ -106,10 +106,11 @@ pub const PreparedTieOrder = opaque {
             defer physical.deinit(a);
             documents = try std.math.add(usize, documents, physical.meta.num_docs);
             for (0..physical.meta.num_docs) |doc| {
-                const bytes = try physicalKey(&physical, field, kind, @intCast(doc));
-                try execution.charge(1 + bytes.len);
-                key_bytes = try std.math.add(usize, key_bytes, bytes.len);
-                maximum_key = @max(maximum_key, bytes.len);
+                const row = try physicalKeyRow(&physical, field, kind, @intCast(doc));
+                const blen = try row.byteLen(0);
+                try execution.charge(1 + blen);
+                key_bytes = try std.math.add(usize, key_bytes, blen);
+                maximum_key = @max(maximum_key, blen);
             }
         }
         const entries_bytes = try std.math.mul(usize, documents, @sizeOf(Entry));
@@ -123,12 +124,13 @@ pub const PreparedTieOrder = opaque {
             var physical = try segment.physicalView();
             defer physical.deinit(a);
             for (0..physical.meta.num_docs) |doc| {
-                const bytes = try physicalKey(&physical, field, kind, @intCast(doc));
-                try execution.charge(1 + bytes.len);
-                @memcpy(backing[offset..][0..bytes.len], bytes);
-                entries[index] = .{ .address = .{ .segment = std.math.cast(u32, ordinal) orelse return error.InvalidTieOrder, .doc = @intCast(doc) }, .key = backing[offset..][0..bytes.len] };
+                const row = try physicalKeyRow(&physical, field, kind, @intCast(doc));
+                const blen = try row.byteLen(0);
+                try execution.charge(1 + blen);
+                const copied = try row.readInto(0, backing[offset..][0..blen]);
+                entries[index] = .{ .address = .{ .segment = std.math.cast(u32, ordinal) orelse return error.InvalidTieOrder, .doc = @intCast(doc) }, .key = copied };
                 index += 1;
-                offset += bytes.len;
+                offset += blen;
             }
         }
         const prefix = backing[offset..];

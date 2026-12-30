@@ -56,7 +56,7 @@ pub const Iterator = struct {
     index: usize = 0,
     pub fn next(it: *@This(), budget: anytype) !?Value {
         if (it.index == it.row.len()) return null;
-        const bytes = try it.row.at(it.index);
+        const bytes = try it.row.at(it.allocator, it.index);
         it.index += 1;
         try budget.charge(1 + bytes.len);
         try typed_mod.validate(it.descriptor.source, bytes);

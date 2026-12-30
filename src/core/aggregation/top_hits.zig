@@ -196,7 +196,8 @@ pub const Collector = struct {
                 const sa = scratch_arena.?.allocator();
                 value.* = try self.plan.data().sorts[index].?.sortValue(sa, segment, doc, spec, budget);
             } else if (spec.kind == .string) {
-                const text = try (try segment.stringRow(spec.field, doc)).select(spec.selector);
+                if (scratch_arena == null) scratch_arena = std.heap.ArenaAllocator.init(transient);
+                const text = try (try segment.stringRow(spec.field, doc)).select(scratch_arena.?.allocator(), spec.selector);
                 value.* = .{ .present = text != null, .encoded = 0, .text = text orelse "" };
             } else {
                 const encoded = try segment.numericSortValue(spec.field, doc, spec.selector);
@@ -278,7 +279,10 @@ pub const Collector = struct {
         const output = try a.alloc(Hit, entries.len - begin);
         var scratch = std.heap.ArenaAllocator.init(transient);
         defer scratch.deinit();
+        var scope_scratch = std.heap.ArenaAllocator.init(transient);
+        defer scope_scratch.deinit();
         for (output, entries[begin..]) |*hit, fin_entry| {
+            _ = scope_scratch.reset(.retain_capacity);
             const entry = fin_entry.sorted;
             // Re-bind the retained ZJS3 nested object scope (if any) so JSON
             // projections on `nested -> top_hits` read only the matched object!
@@ -291,7 +295,7 @@ pub const Collector = struct {
                 if (fin_entry.json_scope) |sc| {
                     const seg = &reader.segments[entry.hit.segment_ord];
                     const jrow = try seg.jsonRow(sc.field, entry.hit.doc_id, reader.schema.field(sc.field).json_options);
-                    const ev = try jrow.events(sc.row_index);
+                    const ev = try jrow.events(scope_scratch.allocator(), sc.row_index);
                     saved_budget_scope = budget.active_json_scope;
                     scope_bound = true;
                     budget.active_json_scope = .{
@@ -390,9 +394,11 @@ fn project(a: std.mem.Allocator, reader: *const Reader, hit: search.Hit, fid: u1
     const ords = try segment.stringRow(fid, hit.doc_id);
     const output = try a.alloc(Value, ords.len());
     for (output, 0..) |*value, i| {
-        const text = try ords.at(i);
-        try budget.charge(1 + text.len);
-        value.* = .{ .text = try a.dupe(u8, text) };
+        const vlen = try ords.byteLen(i);
+        try budget.charge(1 + vlen);
+        const buf = try a.alloc(u8, vlen);
+        _ = try ords.readInto(i, buf);
+        value.* = .{ .text = buf };
     }
     return output;
 }

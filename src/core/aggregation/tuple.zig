@@ -294,7 +294,17 @@ fn preparedDocumentFast(a: std.mem.Allocator, stack_buf: []u8, stack_keys: *[1][
                 if (!source.ordering.missing_bucket) return .{ .keys = &.{}, .missing = true };
                 if (!appendComponentToBuf(stack_buf, &pos, source.ordering, .missing)) return preparedDocument(a, segment, doc, sources, budget);
             } else {
-                const text = try row.at(0);
+                const is_paged = switch (row) {
+                    .strings => |v| v.field.paged != null,
+                    .overlay => |v| v.paged != null,
+                    else => false,
+                };
+                var term_buf: [512]u8 = undefined;
+                const text: []const u8 = if (is_paged) blk_t: {
+                    const tlen = try row.byteLen(0);
+                    if (tlen <= term_buf.len) break :blk_t try row.readInto(0, &term_buf);
+                    break :blk_t try row.at(a, 0);
+                } else try row.at(a, 0);
                 pending_work += 1 + text.len;
                 if (!appendComponentToBuf(stack_buf, &pos, source.ordering, .{ .text = text })) return preparedDocument(a, segment, doc, sources, budget);
             }
@@ -343,7 +353,7 @@ fn preparedDocument(a: std.mem.Allocator, segment: *Segment, doc: u32, sources: 
         } else {
             const row = try segment.stringRow(value_source.field(), doc);
             for (0..row.len()) |i| {
-                const text = try row.at(i);
+                const text = try row.at(a, i);
                 try budget.charge(1 + text.len);
                 try values.append(a, try component(a, source.ordering, .{ .text = text }));
             }

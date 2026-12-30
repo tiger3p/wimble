@@ -2,6 +2,7 @@
 //! Values use the engine's monotonic u64 encoding for u64/i64/finite f64.
 const allocation_test_mod = @import("../testing/allocations.zig");
 const byte_io = @import("../storage/io.zig");
+const checksum_mod = @import("../storage/checksum.zig");
 const selection_mod = @import("selection.zig");
 
 const std = @import("std");
@@ -27,7 +28,7 @@ pub const Writer = struct {
     fields: u16,
     written: u16 = 0,
     previous: ?u16 = null,
-    crc: std.hash.crc.@"CRC-32/ISO-HDLC" = .init(),
+    crc: checksum_mod.Crc32 = .init(),
     finished: bool = false,
     pub fn init(sink: byte_io.Sink, docs: u32, fields: u16) !Writer {
         if (sink.pos != 0) return error.CorruptFile;
@@ -45,9 +46,50 @@ pub const Writer = struct {
         try self.sink.bytes(&bytes);
         self.crc.update(&bytes);
     }
-    pub fn field(self: *Writer, a: A, fid: u16, rows: []const []const u64) !void {
-        if (self.finished or self.written == self.fields or rows.len != self.docs) return error.CorruptFile;
+    pub const FieldStream = struct {
+        writer: *Writer,
+        fid: u16,
+        count: u64,
+        addr_written: u64 = 0,
+        next_addr: u64 = 0,
+        val_written: u64 = 0,
+
+        pub fn writeDocLen(self: *FieldStream, row_len: usize) !void {
+            if (self.addr_written >= self.writer.docs) return error.CorruptFile;
+            try self.writer.integer(u64, self.next_addr);
+            self.next_addr = std.math.add(u64, self.next_addr, row_len) catch return error.CorruptFile;
+            self.addr_written += 1;
+        }
+
+        pub fn finishAddresses(self: *FieldStream) !void {
+            if (self.addr_written != self.writer.docs or self.next_addr != self.count) return error.CorruptFile;
+            try self.writer.integer(u64, self.next_addr);
+            self.addr_written += 1;
+        }
+
+        pub fn writeSortedValue(self: *FieldStream, v: u64, prev: *?u64) !void {
+            if (self.addr_written != @as(u64, self.writer.docs) + 1 or self.val_written >= self.count) return error.CorruptFile;
+            if (prev.*) |p| if (v < p) return error.CorruptFile;
+            prev.* = v;
+            try self.writer.integer(u64, v);
+            self.val_written += 1;
+        }
+
+        pub fn finish(self: *FieldStream) !void {
+            if (self.addr_written != @as(u64, self.writer.docs) + 1 or self.val_written != self.count) return error.CorruptFile;
+            self.writer.previous = self.fid;
+            self.writer.written += 1;
+        }
+    };
+    pub fn beginField(self: *Writer, fid: u16, count: u64) !FieldStream {
+        if (self.finished or self.written == self.fields) return error.CorruptFile;
         if (self.previous) |prev| if (fid <= prev) return error.CorruptFile;
+        try self.integer(u16, fid);
+        try self.integer(u64, count);
+        return .{ .writer = self, .fid = fid, .count = count };
+    }
+    pub fn field(self: *Writer, a: A, fid: u16, rows: []const []const u64) !void {
+        if (rows.len != self.docs) return error.CorruptFile;
         var count: u64 = 0;
         var largest: usize = 0;
         for (rows) |row| {
@@ -57,21 +99,16 @@ pub const Writer = struct {
         // Only one document is copied/sorted at a time, never the whole column.
         const scratch = try a.alloc(u64, largest);
         defer a.free(scratch);
-        try self.integer(u16, fid);
-        try self.integer(u64, count);
-        var address: u64 = 0;
-        for (rows) |row| {
-            try self.integer(u64, address);
-            address += row.len;
-        }
-        try self.integer(u64, address);
+        var stream = try self.beginField(fid, count);
+        for (rows) |row| try stream.writeDocLen(row.len);
+        try stream.finishAddresses();
         for (rows) |row| {
             @memcpy(scratch[0..row.len], row);
             std.mem.sort(u64, scratch[0..row.len], {}, std.sort.asc(u64));
-            for (scratch[0..row.len]) |value| try self.integer(u64, value);
+            var prev: ?u64 = null;
+            for (scratch[0..row.len]) |value| try stream.writeSortedValue(value, &prev);
         }
-        self.previous = fid;
-        self.written += 1;
+        try stream.finish();
     }
     pub fn finish(self: *Writer) !void {
         if (self.finished or self.written != self.fields) return error.CorruptFile;
@@ -81,12 +118,19 @@ pub const Writer = struct {
 };
 
 pub const Values = struct {
-    bytes: []const u8,
+    bytes: []const u8 = &.{},
+    paged: ?struct { file: byte_io.PagedFile, off: u64, count: usize } = null,
     pub fn len(self: Values) usize {
+        if (self.paged) |p| return p.count;
         return self.bytes.len / 8;
     }
     pub fn at(self: Values, index: usize) !u64 {
         if (index >= self.len()) return error.InvalidValueIndex;
+        if (self.paged) |p| {
+            var buf: [8]u8 = undefined;
+            p.file.readExact(p.off + @as(u64, index) * 8, &buf) catch return error.CorruptFile;
+            return std.mem.readInt(u64, &buf, .little);
+        }
         return byte_io.getU64(self.bytes, index * 8);
     }
     pub fn select(self: Values, selector: Selector) !?u64 {
@@ -107,10 +151,24 @@ pub const Values = struct {
 pub const Field = struct {
     id: u16,
     docs: u32,
-    addresses: []const u8,
-    values: []const u8,
+    addresses: []const u8 = &.{},
+    values: []const u8 = &.{},
+    paged: ?struct { file: byte_io.PagedFile, addr_off: u64, val_off: u64, count: u64 } = null,
+    pub fn valueCount(self: Field) usize {
+        if (self.paged) |p| return @intCast(p.count);
+        return self.values.len / 8;
+    }
     pub fn row(self: Field, doc: u32) !Values {
         if (doc >= self.docs) return error.InvalidDocument;
+        if (self.paged) |p| {
+            var pair: [16]u8 = undefined;
+            p.file.readExact(p.addr_off + @as(u64, doc) * 8, &pair) catch return error.CorruptFile;
+            const start = byte_io.getU64(&pair, 0);
+            const end = byte_io.getU64(&pair, 8);
+            if (end < start or end > p.count) return error.CorruptFile;
+            const n = std.math.cast(usize, end - start) orelse return error.CorruptFile;
+            return .{ .paged = .{ .file = p.file, .off = p.val_off + start * 8, .count = n } };
+        }
         const start = byte_io.getU64(self.addresses, @as(usize, doc) * 8);
         const end = byte_io.getU64(self.addresses, (@as(usize, doc) + 1) * 8);
         if (end < start or end > self.values.len / 8) return error.CorruptFile;
@@ -118,45 +176,101 @@ pub const Field = struct {
     }
 };
 pub const Reader = struct {
-    image: []const u8,
+    source: byte_io.ByteSource = .{ .slice = &.{} },
     docs: u32,
     fields: u16,
+    receipt: checksum_mod.Receipt = .{ .size = 0, .crc32 = 0 },
     pub fn init(image: []const u8) !Reader {
-        if (image.len < header + 4) return error.CorruptFile;
-        _ = byte_io.verifyHeader(image, magic) catch return error.CorruptFile;
-        if (byte_io.getU16(image, 6) != 1 or std.hash.crc.@"CRC-32/ISO-HDLC".hash(image[0 .. image.len - 4]) != byte_io.getU32(image, image.len - 4)) return error.CorruptFile;
-        const reader = Reader{ .image = image, .docs = byte_io.getU32(image, 8), .fields = byte_io.getU16(image, 12) };
+        return initSource(.fromSlice(image));
+    }
+    pub fn initSource(source: byte_io.ByteSource) !Reader {
+        const total = std.math.cast(usize, source.len()) orelse return error.CorruptFile;
+        if (total < header + 4) return error.CorruptFile;
+        var hdr: [header]u8 = undefined;
+        try source.readExact(0, &hdr);
+        _ = byte_io.verifyHeader(&hdr, magic) catch return error.CorruptFile;
+        var footer: [4]u8 = undefined;
+        try source.readExact(total - 4, &footer);
+        const body_crc = try source.crc32Range(0, total - 4);
+        if (byte_io.getU16(&hdr, 6) != 1 or body_crc != byte_io.getU32(&footer, 0)) return error.CorruptFile;
+        const reader = Reader{
+            .source = source,
+            .docs = byte_io.getU32(&hdr, 8),
+            .fields = byte_io.getU16(&hdr, 12),
+            .receipt = .{ .size = total, .crc32 = checksum_mod.Crc32.extend(body_crc, &footer) },
+        };
         var offset: usize = header;
         var previous: ?u16 = null;
         for (0..reader.fields) |_| {
             const f = try reader.readField(&offset);
             if (previous) |prev| if (f.id <= prev) return error.CorruptFile;
             previous = f.id;
-            if (byte_io.getU64(f.addresses, 0) != 0 or byte_io.getU64(f.addresses, @as(usize, f.docs) * 8) != f.values.len / 8) return error.CorruptFile;
-            for (0..f.docs) |doc| {
-                const values = try f.row(@intCast(doc));
-                var prev: ?u64 = null;
-                for (0..values.len()) |i| {
-                    const value = try values.at(i);
-                    if (prev) |p| if (value < p) return error.CorruptFile;
-                    prev = value;
-                }
-            }
+            try validateFieldOrder(source, f);
         }
-        if (offset != image.len - 4) return error.CorruptFile;
+        if (offset != total - 4) return error.CorruptFile;
         return reader;
     }
+    fn validateFieldOrder(source: byte_io.ByteSource, f: Field) !void {
+        if (f.paged) |p| {
+            if ((try source.readU64(p.addr_off)) != 0 or (try source.readU64(p.addr_off + @as(u64, f.docs) * 8)) != p.count) return error.CorruptFile;
+            var addr_buf: [257 * 8]u8 = undefined;
+            var doc: usize = 0;
+            while (doc < f.docs) {
+                const batch: usize = @min(@as(usize, 256), @as(usize, f.docs) - doc);
+                try source.readExact(p.addr_off + @as(u64, doc) * 8, addr_buf[0 .. (batch + 1) * 8]);
+                for (0..batch) |b| {
+                    const start = byte_io.getU64(&addr_buf, b * 8);
+                    const end = byte_io.getU64(&addr_buf, (b + 1) * 8);
+                    if (end < start or end > p.count) return error.CorruptFile;
+                    var prev: ?u64 = null;
+                    var idx = start;
+                    var val_buf: [256 * 8]u8 = undefined;
+                    while (idx < end) {
+                        const vbatch: usize = @intCast(@min(@as(u64, 256), end - idx));
+                        try source.readExact(p.val_off + idx * 8, val_buf[0 .. vbatch * 8]);
+                        for (0..vbatch) |vi| {
+                            const v = byte_io.getU64(&val_buf, vi * 8);
+                            if (prev) |pv| if (v < pv) return error.CorruptFile;
+                            prev = v;
+                        }
+                        idx += vbatch;
+                    }
+                }
+                doc += batch;
+            }
+            return;
+        }
+        if (byte_io.getU64(f.addresses, 0) != 0 or byte_io.getU64(f.addresses, @as(usize, f.docs) * 8) != f.values.len / 8) return error.CorruptFile;
+        for (0..f.docs) |doc| {
+            const values = try f.row(@intCast(doc));
+            var prev: ?u64 = null;
+            for (0..values.len()) |i| {
+                const value = try values.at(i);
+                if (prev) |p| if (value < p) return error.CorruptFile;
+                prev = value;
+            }
+        }
+    }
+    pub fn integrityReceipt(self: Reader) checksum_mod.Receipt {
+        return self.receipt;
+    }
     fn readField(self: Reader, offset: *usize) !Field {
-        const limit = self.image.len - 4;
+        const total = std.math.cast(usize, self.source.len()) orelse return error.CorruptFile;
+        const limit = total - 4;
         if (offset.* > limit or limit - offset.* < 10) return error.CorruptFile;
         const base = offset.*;
-        const count = byte_io.getU64(self.image, base + 2);
+        var fhdr: [10]u8 = undefined;
+        try self.source.readExact(base, &fhdr);
+        const count = byte_io.getU64(&fhdr, 2);
         const addresses = (@as(u64, self.docs) + 1) * 8;
         if (addresses > limit - base - 10) return error.CorruptFile;
         const start = base + 10 + @as(usize, @intCast(addresses));
         if (count > (limit - start) / 8) return error.CorruptFile;
         offset.* = start + @as(usize, @intCast(count)) * 8;
-        return .{ .id = byte_io.getU16(self.image, base), .docs = self.docs, .addresses = self.image[base + 10 .. start], .values = self.image[start..offset.*] };
+        if (self.source.sliceOrNull()) |img| {
+            return .{ .id = byte_io.getU16(&fhdr, 0), .docs = self.docs, .addresses = img[base + 10 .. start], .values = img[start..offset.*] };
+        }
+        return .{ .id = byte_io.getU16(&fhdr, 0), .docs = self.docs, .paged = .{ .file = self.source.file, .addr_off = base + 10, .val_off = start, .count = count } };
     }
     pub fn field(self: Reader, fid: u16) !?Field {
         var offset: usize = header;

@@ -477,7 +477,7 @@ test "JSON nested collectMatches ordinals slices and scoped nested aggregation p
         const q = try zs.json_nested.prepare(arena.allocator(), .{ .field = 0, .path = &.{"items"}, .filter = red_filter }, .{}, 0, &budget);
         var eval = try zs.json_nested.Evaluator.init(arena.allocator(), q.prepared.?, null);
         const row = try r_all.segments[0].jsonRow(0, 0, .{});
-        const ev = try row.events(0);
+        const ev = try row.events(arena.allocator(), 0);
         const row_bytes = ev.bytesSlice();
         var matches: std.ArrayList(zs.json_nested.MatchedScope) = .empty;
         try eval.collectMatches(arena.allocator(), ev, 0, &matches);

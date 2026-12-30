@@ -13,6 +13,8 @@ const numeric = @import("numeric.zig");
 const strings = @import("strings.zig");
 const binary = @import("binary.zig");
 const directory = @import("../index/catalog/directory.zig");
+const byte_io = @import("../storage/io.zig");
+const checksum_mod = @import("../storage/checksum.zig");
 const json_codec = @import("../json/codec.zig");
 const json_options = @import("../json/options.zig");
 
@@ -28,20 +30,20 @@ const A = std.mem.Allocator;
 /// Ownership/deinitialization remains with Owner; no view allocation or copying.
 pub fn Access(comptime Owner: type) type {
     return struct {
-        pub fn present(self: *const Owner, field: u16, doc: u32) bool {
+        pub fn present(self: *const Owner, field: u16, doc: u32) error{CorruptFile}!bool {
             if (doc >= self.meta.num_docs) return false;
             if (comptime @hasField(Owner, "live_image")) if (self.live_image != null and self.isDeleted(doc)) return false;
-            if (self.columns.row(field, doc)) |row| return row.len() != 0;
+            if (try self.columns.rowPresent(field, doc)) |p| return p;
             return presence_mod.contains(self.presence_reader.column(field), doc);
         }
         pub fn numericRow(self: *const Owner, field: u16, doc: u32) !NumericRow {
             if (doc >= self.meta.num_docs) return error.CorruptFile;
             if (comptime @hasField(Owner, "live_image")) if (self.live_image != null and self.isDeleted(doc)) return .empty;
-            if (self.columns.row(field, doc)) |row| {
+            if (try self.columns.row(field, doc)) |row| {
                 if (row.kind != .numeric) return error.CorruptFile;
                 return .{ .overlay = row };
             }
-            if (!self.present(field, doc)) return .empty;
+            if (!try self.present(field, doc)) return .empty;
             if (self.numeric_reader) |r| if (try r.field(field)) |column| return .{ .stored = try column.row(doc) };
             const r = self.column_reader orelse return error.CorruptFile;
             const column = (try r.columnForField(field)) orelse return error.CorruptFile;
@@ -50,7 +52,7 @@ pub fn Access(comptime Owner: type) type {
         pub fn stringRow(self: *const Owner, field: u16, doc: u32) !BytesRow {
             if (doc >= self.meta.num_docs) return error.CorruptFile;
             if (comptime @hasField(Owner, "live_image")) if (self.live_image != null and self.isDeleted(doc)) return .empty;
-            if (self.columns.row(field, doc)) |row| {
+            if (try self.columns.row(field, doc)) |row| {
                 if (row.kind != .strings) return error.CorruptFile;
                 return .{ .overlay = row };
             }
@@ -61,7 +63,7 @@ pub fn Access(comptime Owner: type) type {
         pub fn binaryRow(self: *const Owner, field: u16, doc: u32) !BytesRow {
             if (doc >= self.meta.num_docs) return error.CorruptFile;
             if (comptime @hasField(Owner, "live_image")) if (self.live_image != null and self.isDeleted(doc)) return .empty;
-            if (self.columns.row(field, doc)) |row| {
+            if (try self.columns.row(field, doc)) |row| {
                 if (row.kind != .binary) return error.CorruptFile;
                 return .{ .overlay = row };
             }
@@ -129,19 +131,83 @@ pub const BytesRow = union(enum) {
             .slice => |v| v.len,
         };
     }
-    pub fn at(self: BytesRow, i: usize) ![]const u8 {
+    pub fn byteLen(self: BytesRow, i: usize) error{CorruptFile}!usize {
         if (i >= self.len()) return error.CorruptFile;
         return switch (self) {
             .empty => unreachable,
-            .stored => |v| try v.at(i),
-            .strings => |v| try v.field.term(try v.ordinals.at(i)),
-            .overlay => |v| try v.value(i),
+            .stored => |v| v.byteLen(i) catch error.CorruptFile,
+            .strings => |v| v.field.termLen(v.ordinals.at(i) catch return error.CorruptFile),
+            .overlay => |v| v.byteLen(i),
+            .slice => |v| v[i].len,
+        };
+    }
+    pub fn readInto(self: BytesRow, i: usize, dst: []u8) error{CorruptFile}![]const u8 {
+        if (i >= self.len()) return error.CorruptFile;
+        return switch (self) {
+            .empty => unreachable,
+            .stored => |v| v.readInto(i, dst) catch error.CorruptFile,
+            .strings => |v| v.field.readTermInto(v.ordinals.at(i) catch return error.CorruptFile, dst),
+            .overlay => |v| v.readInto(i, dst),
+            .slice => |v| blk: {
+                if (dst.len < v[i].len) return error.CorruptFile;
+                @memcpy(dst[0..v[i].len], v[i]);
+                break :blk dst[0..v[i].len];
+            },
+        };
+    }
+    pub fn emitTo(self: BytesRow, i: usize, target: anytype) !void {
+        if (i >= self.len()) return error.CorruptFile;
+        switch (self) {
+            .empty => unreachable,
+            .stored => |v| try v.emitTo(i, target),
+            .strings => |v| try v.field.emitTermTo(v.ordinals.at(i) catch return error.CorruptFile, target),
+            .overlay => |v| try v.emitTo(i, target),
+            .slice => |v| {
+                try execution_mod.charge(v[i].len + 1);
+                try target.bytes(v[i]);
+            },
+        }
+    }
+    pub fn at(self: BytesRow, a: A, i: usize) ![]const u8 {
+        if (i >= self.len()) return error.CorruptFile;
+        return switch (self) {
+            .empty => unreachable,
+            .stored => |v| v.at(a, i) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.CorruptFile,
+            },
+            .strings => |v| try v.field.term(a, v.ordinals.at(i) catch return error.CorruptFile),
+            .overlay => |v| try v.value(a, i),
             .slice => |v| v[i],
         };
     }
+    /// Validate a typed/spatial binary row entry in place (0 heap allocations) and extract its spatial coordinates.
+    pub fn readSpatialCoordinatesChecked(self: BytesRow, i: usize, def: schema_mod.FieldDef, spec: spatial_tree_mod.Spec, buf: *[128]u8) ![]const u8 {
+        if (i >= self.len()) return error.CorruptFile;
+        return switch (self) {
+            .empty => unreachable,
+            .slice => |v| blk: {
+                try typed_mod.validate(def, v[i]);
+                const c = try spec.coordinates(v[i]);
+                @memcpy(buf[0..c.len], c);
+                break :blk buf[0..c.len];
+            },
+            .stored => |v| blk: {
+                const sp = try v.valueSpan(i);
+                try typed_mod.validateSpan(def, sp.source, sp.offset, sp.len);
+                break :blk try v.readCoordinates(i, spec, buf);
+            },
+            .overlay => |v| blk: {
+                const sp = try v.valueSpan(i);
+                try typed_mod.validateSpan(def, sp.source, sp.offset, sp.len);
+                break :blk try v.readCoordinates(i, spec, buf);
+            },
+            .strings => error.CorruptFile,
+        };
+    }
     /// String rows are already sorted and unique. Binary callers preserve source order.
-    pub fn select(self: BytesRow, selector: strings.Field.Selector) !?[]const u8 {
-        return try self.at(selector.index(self.len()) orelse return null);
+    pub fn select(self: BytesRow, a: A, selector: strings.Field.Selector) !?[]const u8 {
+        return try self.at(a, selector.index(self.len()) orelse return null);
     }
 };
 pub fn kind(def: schema_mod.FieldDef) delta.Kind {
@@ -150,9 +216,10 @@ pub fn kind(def: schema_mod.FieldDef) delta.Kind {
     return .binary;
 }
 /// Only the row-address layout is retained; JSON never needs a spatial tree.
-/// Empty image denotes an absent immutable source, without another allocation.
+/// An absent immutable source has present == false, without another allocation.
 const JsonSource = struct {
-    image: []const u8 = &.{},
+    source: byte_io.ByteSource = .{ .slice = &.{} },
+    present: bool = false,
     docs: u32 = 0,
     rows: u32 = 0,
     delta: bool = false,
@@ -160,10 +227,10 @@ const JsonSource = struct {
     offsets_at: usize = 0,
     fn from(input: ?delta.Reader) JsonSource {
         const r = input orelse return .{};
-        return .{ .image = r.image, .docs = r.docs, .rows = r.rows, .delta = r.delta, .ids_at = r.ids_at, .offsets_at = r.offsets_at };
+        return .{ .source = r.source, .present = true, .docs = r.docs, .rows = r.rows, .delta = r.delta, .ids_at = r.ids_at, .offsets_at = r.offsets_at };
     }
     fn reader(self: JsonSource) delta.Reader {
-        return .{ .image = self.image, .kind = .binary, .field = 0, .docs = self.docs, .rows = self.rows, .delta = self.delta, .ids_at = self.ids_at, .offsets_at = self.offsets_at };
+        return .{ .source = self.source, .kind = .binary, .field = 0, .docs = self.docs, .rows = self.rows, .delta = self.delta, .ids_at = self.ids_at, .offsets_at = self.offsets_at };
     }
 };
 const JsonProofData = struct { base: JsonSource, changes: JsonSource };
@@ -173,48 +240,59 @@ const JsonProof = opaque {
     fn data(self: *const JsonProof) *const JsonProofData {
         return @ptrCast(@alignCast(self));
     }
-    fn row(self: *const JsonProof, doc: u32) ?JsonRow {
+    fn row(self: *const JsonProof, doc: u32) !?JsonRow {
         const proof = self.data();
         for ([_]JsonSource{ proof.changes, proof.base }, [_]u1{ 1, 0 }) |source, which| {
-            if (source.image.len == 0) continue;
-            if (source.reader().findOrdinal(doc)) |ordinal| return .{ .overlay = .{ .proof = self, .source = which, .ordinal = ordinal, .values = source.reader().rowAt(ordinal).len() } };
+            if (!source.present) continue;
+            const r = source.reader();
+            if (try r.findOrdinal(doc)) |ordinal| return .{ .overlay = .{ .proof = self, .source = which, .ordinal = ordinal, .values = (try r.rowAt(ordinal)).len() } };
         }
         return null;
     }
-    fn events(self: *const JsonProof, source: u1, ordinal: u32, index: usize) !json_codec.RowEvents {
+    fn events(self: *const JsonProof, a: A, source: u1, ordinal: u32, index: usize) !json_codec.RowEvents {
         const proof = self.data();
         const image = if (source == 0) proof.base else proof.changes;
-        if (ordinal >= image.rows) return error.CorruptFile;
-        return .{ .mapped = try json_codec.MappedEvents.init(try image.reader().rowAt(ordinal).value(index), .{}) };
+        if (!image.present or ordinal >= image.rows) return error.CorruptFile;
+        const r = try image.reader().rowAt(ordinal);
+        return .{ .mapped = try json_codec.MappedEvents.init(try r.value(a, index), .{}) };
     }
-    fn sourceIterator(self: *const JsonProof, source: u1, ordinal: u32, index: usize) !json_codec.RowIterator {
-        return .{ .events = try self.events(source, ordinal, index) };
+    fn sourceIterator(self: *const JsonProof, a: A, source: u1, ordinal: u32, index: usize) !json_codec.RowIterator {
+        return .{ .events = try self.events(a, source, ordinal, index) };
     }
 };
 pub const Field = struct {
     ref: Ref,
-    base_map: ?directory.MappedFile = null,
-    delta_map: ?directory.MappedFile = null,
+    base_file: ?directory.BlockReader = null,
+    delta_file: ?directory.BlockReader = null,
     base: ?delta.Reader = null,
     changes: ?delta.Reader = null,
     /// Present only after Set.open validates every immutable JSON overlay row.
     json: ?*const JsonProof = null,
-    pub fn row(self: *const Field, doc: u32) ?delta.Row {
-        if (self.changes) |d| if (d.find(doc)) |value| return value;
-        return if (self.base) |b| b.find(doc) else null;
+    pub fn isMapped(self: *const Field) bool {
+        if (self.base_file) |*f| if (f.isMapped()) return true;
+        if (self.delta_file) |*f| if (f.isMapped()) return true;
+        return false;
+    }
+    pub fn row(self: *const Field, doc: u32) error{CorruptFile}!?delta.Row {
+        if (self.changes) |d| if (try d.find(doc)) |value| return value;
+        return if (self.base) |b| try b.find(doc) else null;
+    }
+    pub fn rowPresent(self: *const Field, doc: u32) error{CorruptFile}!?bool {
+        if (self.changes) |d| if (try d.rowPresent(doc)) |p| return p;
+        return if (self.base) |b| try b.rowPresent(doc) else null;
     }
     fn deinit(self: *Field, a: A) void {
         if (self.json) |proof| a.destroy(@constCast(proof.data()));
-        if (self.base_map) |*m| m.destroy();
-        if (self.delta_map) |*m| m.destroy();
+        if (self.base_file) |*f| f.close();
+        if (self.delta_file) |*f| f.close();
     }
     pub fn jsonRow(self: *const Field, doc: u32) !?JsonRow {
         return (self.json orelse return error.CorruptFile).row(doc);
     }
     /// Integrity comparison reads each immutable source, including overwritten
     /// rows, through this same owner rather than revalidating its JSON bytes.
-    pub fn jsonSourceIterator(self: *const Field, source: u1, ordinal: u32, index: usize) !json_codec.RowIterator {
-        return (self.json orelse return error.CorruptFile).sourceIterator(source, ordinal, index);
+    pub fn jsonSourceIterator(self: *const Field, a: A, source: u1, ordinal: u32, index: usize) !json_codec.RowIterator {
+        return (self.json orelse return error.CorruptFile).sourceIterator(a, source, ordinal, index);
     }
 };
 
@@ -234,16 +312,22 @@ pub const JsonRow = union(enum) {
             .prepared => |row| row.row().len(),
         };
     }
-    pub fn events(self: @This(), index: usize) !json_codec.RowEvents {
+    pub fn events(self: @This(), a: A, index: usize) !json_codec.RowEvents {
         return switch (self) {
             .empty => error.CorruptFile,
-            .base => |row| .{ .checked = try json_codec.Events.init(row.values.at(index) catch return error.CorruptFile, row.options) },
-            .overlay => |row| row.proof.events(row.source, row.ordinal, index),
+            .base => |row| blk: {
+                const raw = row.values.at(a, index) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.CorruptFile,
+                };
+                break :blk .{ .checked = try json_codec.Events.init(raw, row.options) };
+            },
+            .overlay => |row| row.proof.events(a, row.source, row.ordinal, index),
             .prepared => |row| row.jsonEvents(index) catch return error.CorruptFile,
         };
     }
-    pub fn jsonIterator(self: @This(), index: usize) !json_codec.RowIterator {
-        return .{ .events = try self.events(index) };
+    pub fn jsonIterator(self: @This(), a: A, index: usize) !json_codec.RowIterator {
+        return .{ .events = try self.events(a, index) };
     }
 };
 pub const Set = struct {
@@ -264,12 +348,12 @@ pub const Set = struct {
             opened += 1;
             var name: [64]u8 = undefined;
             if (ref.base != 0) {
-                opened_field.base_map = try dir.mapSegmentFile(id, try ref.ext(&name, ref.base));
-                opened_field.base = try delta.Reader.init(opened_field.base_map.?.bytes());
+                opened_field.base_file = try dir.openBlockReader(id, try ref.ext(&name, ref.base));
+                opened_field.base = try delta.Reader.initSource(opened_field.base_file.?.byteSource());
             }
             if (ref.delta != 0) {
-                opened_field.delta_map = try dir.mapSegmentFile(id, try ref.ext(&name, ref.delta));
-                opened_field.changes = try delta.Reader.init(opened_field.delta_map.?.bytes());
+                opened_field.delta_file = try dir.openBlockReader(id, try ref.ext(&name, ref.delta));
+                opened_field.changes = try delta.Reader.initSource(opened_field.delta_file.?.byteSource());
             }
             if (ref.field >= schema.numFields() or (ref.base == 0 and ref.delta == 0)) return error.CorruptFile;
             const def = schema.field(ref.field);
@@ -283,11 +367,14 @@ pub const Set = struct {
                 }
 
                 for (0..r.rows) |row_id| {
-                    const value_row = r.rowAt(@intCast(row_id));
+                    const value_row = try r.rowAt(@intCast(row_id));
                     if (!def.multi_valued and value_row.len() > 1) return error.CorruptFile;
-                    if (def.type.isTypedColumn()) for (0..value_row.len()) |i| typed_mod.validateSearchColumn(def, try value_row.value(i)) catch |err| return switch (err) {
-                        error.SearchCancelled, error.QueryTooComplex => err,
-                        else => error.CorruptFile,
+                    if (def.type.isTypedColumn()) for (0..value_row.len()) |i| {
+                        const span = try value_row.valueSpan(i);
+                        typed_mod.validateSearchColumnSpan(def, span.source, span.offset, span.len) catch |err| return switch (err) {
+                            error.SearchCancelled, error.QueryTooComplex => err,
+                            else => error.CorruptFile,
+                        };
                     };
                     if (def.type.isNumeric()) for (0..value_row.len()) |i| if (!typed_mod.validNumericEncoding(def.type, try value_row.number(i))) {
                         return error.CorruptFile;
@@ -307,6 +394,38 @@ pub const Set = struct {
         self.allocator.free(self.fields);
         self.fields = &.{};
     }
+    pub fn integrityBytes(self: *const Set, ext: []const u8) ?[]const u8 {
+        var name: [64]u8 = undefined;
+        for (self.fields) |*f| {
+            if (f.ref.base != 0) {
+                if (f.ref.ext(&name, f.ref.base)) |base_ext| {
+                    if (std.mem.eql(u8, ext, base_ext)) return if (f.base_file) |*bf| bf.slice() else null;
+                } else |_| {}
+            }
+            if (f.ref.delta != 0) {
+                if (f.ref.ext(&name, f.ref.delta)) |delta_ext| {
+                    if (std.mem.eql(u8, ext, delta_ext)) return if (f.delta_file) |*df| df.slice() else null;
+                } else |_| {}
+            }
+        }
+        return null;
+    }
+    pub fn integrityReceipt(self: *const Set, ext: []const u8) ?checksum_mod.Receipt {
+        var name: [64]u8 = undefined;
+        for (self.fields) |*f| {
+            if (f.ref.base != 0) {
+                if (f.ref.ext(&name, f.ref.base)) |base_ext| {
+                    if (std.mem.eql(u8, ext, base_ext)) return if (f.base) |r| r.integrityReceipt() else null;
+                } else |_| {}
+            }
+            if (f.ref.delta != 0) {
+                if (f.ref.ext(&name, f.ref.delta)) |delta_ext| {
+                    if (std.mem.eql(u8, ext, delta_ext)) return if (f.changes) |r| r.integrityReceipt() else null;
+                } else |_| {}
+            }
+        }
+        return null;
+    }
     pub fn field(self: *const Set, fid: u16) ?Field {
         return if (self.fieldPtr(fid)) |found| found.* else null;
     }
@@ -320,8 +439,11 @@ pub const Set = struct {
         }
         return if (low < self.fields.len and self.fields[low].ref.field == fid) &self.fields[low] else null;
     }
-    pub fn row(self: *const Set, fid: u16, doc: u32) ?delta.Row {
-        return if (self.fieldPtr(fid)) |f| f.row(doc) else null;
+    pub fn row(self: *const Set, fid: u16, doc: u32) error{CorruptFile}!?delta.Row {
+        return if (self.fieldPtr(fid)) |f| try f.row(doc) else null;
+    }
+    pub fn rowPresent(self: *const Set, fid: u16, doc: u32) error{CorruptFile}!?bool {
+        return if (self.fieldPtr(fid)) |f| try f.rowPresent(doc) else null;
     }
     pub fn spatial(self: *const Set, fid: u16, original: ?spatial_tree_mod.Reader, docs: u32) SpatialView {
         const overlay = self.fieldPtr(fid);
@@ -355,9 +477,19 @@ pub const View = struct {
         if (self.ram) |ram| if (ram.has(fid)) return ram;
         return null;
     }
-    pub fn row(self: *const View, fid: u16, doc: u32) ?delta.Row {
+    pub fn row(self: *const View, fid: u16, doc: u32) error{CorruptFile}!?delta.Row {
         if (self.ram) |ram| if (ram.row(fid, doc)) |value| return value.row();
         return self.file.row(fid, doc);
+    }
+    pub fn rowPresent(self: *const View, fid: u16, doc: u32) error{CorruptFile}!?bool {
+        if (self.ram) |ram| if (ram.row(fid, doc)) |value| return value.row().len() != 0;
+        return self.file.rowPresent(fid, doc);
+    }
+    pub fn integrityBytes(self: *const View, ext: []const u8) ?[]const u8 {
+        return self.file.integrityBytes(ext);
+    }
+    pub fn integrityReceipt(self: *const View, ext: []const u8) ?checksum_mod.Receipt {
+        return self.file.integrityReceipt(ext);
     }
     pub fn has(self: *const View, fid: u16) bool {
         return self.memoryFor(fid) != null or self.file.has(fid);
@@ -560,7 +692,7 @@ fn NumericCursorFor(comptime ScalarCursor: type) type {
                 // Sorted numeric rows were validated when the snapshot was opened.
                 for (0..changes.rows) |i| {
                     try execution_mod.charge(1);
-                    const changed = changes.rowAt(@intCast(i));
+                    const changed = try changes.rowAt(@intCast(i));
                     if (changed.len() == 0) {
                         all_present = false;
                         continue;
@@ -641,7 +773,7 @@ fn NumericCursorFor(comptime ScalarCursor: type) type {
             if (doc_id >= self.docs) return error.CorruptFile;
             if (self.memory) |memory| if (memory.rows.row(memory.field, doc_id)) |value| return .{ .overlay = value.row() };
             if (self.overlay) |field| {
-                if (field.row(doc_id)) |overlay| {
+                if (try field.row(doc_id)) |overlay| {
                     if (overlay.kind != .numeric) return error.CorruptFile;
                     return .{ .overlay = overlay };
                 }
@@ -848,8 +980,8 @@ pub const SpatialView = struct {
             bits: []u8,
             changes: ?delta.Reader,
             ram: @FieldType(SpatialView, "ram"),
-            pub fn visit(collector: *@This(), doc: u32) error{}!void {
-                if (collector.changes) |changed| if (changed.find(doc) != null) return;
+            pub fn visit(collector: *@This(), doc: u32) error{CorruptFile}!void {
+                if (collector.changes) |changed| if ((try changed.findOrdinal(doc)) != null) return;
                 if (collector.ram) |memory| if (memory.rows.row(memory.field, doc) != null) return;
                 presence_mod.set(collector.bits, doc);
             }

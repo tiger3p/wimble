@@ -4,6 +4,7 @@ const std = @import("std");
 const geo = @import("geo.zig");
 const geotile = @import("geotile.zig");
 const execution = @import("../runtime/execution.zig");
+const byte_io = @import("../storage/io.zig");
 const A = std.mem.Allocator;
 const header = 28;
 const Kind = enum(u8) { point, line, polygon };
@@ -356,6 +357,62 @@ fn bounds(bytes: []u8, coordinates: usize, n: usize) void {
         if (std.mem.order(u8, value, high) == .gt) @memcpy(high, value);
     };
 }
+noinline fn validateSourceLarge(source: byte_io.ByteSource, offset: u64, len: usize, limits: Limits) !void {
+    @setRuntimeSafety(true);
+    const max_shape_bytes = header + 1024 * 4 + 4096 * 8;
+    std.debug.assert(len <= max_shape_bytes);
+    var buf: [max_shape_bytes]u8 = undefined;
+    try source.readExact(offset, buf[0..len]);
+    try validate(buf[0..len], limits);
+}
+
+/// Validate a ZGS1 geometry row directly from a ByteSource without heap allocation.
+pub fn validateSource(source: byte_io.ByteSource, offset: u64, len: u64, limits: Limits) !void {
+    if (source.sliceOrNull()) |img| {
+        const start = std.math.cast(usize, offset) orelse return error.CorruptFile;
+        const n = std.math.cast(usize, len) orelse return error.CorruptFile;
+        if (start > img.len or n > img.len - start) return error.CorruptFile;
+        return validate(img[start .. start + n], limits);
+    }
+    if (len <= 2048) {
+        const n: usize = @intCast(len);
+        var fast: [2048]u8 = undefined;
+        try source.readExact(offset, fast[0..n]);
+        return validate(fast[0..n], limits);
+    }
+    if (len < header) return error.CorruptFile;
+    var hdr: [header]u8 = undefined;
+    try source.readExact(offset, &hdr);
+    if (!std.mem.eql(u8, hdr[16..20], "ZGS1") or hdr[21] != 0) return error.CorruptFile;
+    const kind: Kind = switch (hdr[20]) {
+        0...2 => @fromBackingInt(@intCast(hdr[20])),
+        else => return error.CorruptFile,
+    };
+    const rings = std.mem.readInt(u16, hdr[22..24], .little);
+    const vertices = std.mem.readInt(u32, hdr[24..28], .little);
+    const coordinates = @as(u64, header) + @as(u64, rings) * 4;
+    if (rings == 0 or len != coordinates + @as(u64, vertices) * 8) return error.CorruptFile;
+    if (kind != .polygon and rings != 1) return error.CorruptFile;
+    var previous: u32 = 0;
+    var ring_idx: usize = 0;
+    var ring_buf: [256 * 4]u8 = undefined;
+    while (ring_idx < rings) {
+        const batch: usize = @min(@as(usize, 256), @as(usize, rings) - ring_idx);
+        try source.readExact(offset + header + @as(u64, ring_idx) * 4, ring_buf[0 .. batch * 4]);
+        for (0..batch) |b| {
+            const terminal = std.mem.readInt(u32, ring_buf[b * 4 ..][0..4], .little);
+            if (terminal <= previous or terminal > vertices) return error.CorruptFile;
+            const count = terminal - previous;
+            if ((kind == .point and count != 1) or (kind == .line and count < 2) or (kind == .polygon and count < 4)) return error.CorruptFile;
+            previous = terminal;
+        }
+        ring_idx += batch;
+    }
+    if (previous != vertices) return error.CorruptFile;
+    if (vertices > limits.max_vertices) return error.QueryTooComplex;
+    return @call(.never_inline, validateSourceLarge, .{ source, offset, @as(usize, @intCast(len)), limits });
+}
+
 pub fn validate(bytes: []const u8, limits: Limits) !void {
     const v = try View.read(bytes);
     if (v.vertices > limits.max_vertices) return error.QueryTooComplex;

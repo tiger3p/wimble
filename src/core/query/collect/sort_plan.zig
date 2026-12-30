@@ -109,12 +109,15 @@ pub fn build(reader: Snapshot, allocator: A, sorts: []const search.SortSpec, opt
     owned.* = .{ .allocator = allocator, .storage = std.heap.ArenaAllocator.init(allocator), .snapshot = reader.snapshot_hash, .sorts = &.{}, .segments = &.{}, .metrics = .{ .bytes = 0, .work = 0 } };
     errdefer owned.storage.deinit();
     var memory = memory_mod.Budget{ .backing = owned.storage.allocator(), .max_bytes = options.max_bytes };
-    buildBounded(reader, owned, &memory, sorts, &scope) catch |err| return if (err == error.OutOfMemory and memory.limited) error.QueryTooComplex else err;
+    var scratch_budget = memory_mod.Budget{ .backing = allocator, .max_bytes = options.max_bytes, .refund = true };
+    buildBounded(reader, owned, &memory, &scratch_budget, sorts, &scope) catch |err| return if (err == error.OutOfMemory and (memory.limited or scratch_budget.limited)) error.QueryTooComplex else err;
     return .{ .handle = @ptrCast(owned) };
 }
 
-fn buildBounded(reader: Snapshot, owned: *Data, memory: *memory_mod.Budget, sorts: []const search.SortSpec, scope: *execution.Scope) !void {
+fn buildBounded(reader: Snapshot, owned: *Data, memory: *memory_mod.Budget, scratch_budget: *memory_mod.Budget, sorts: []const search.SortSpec, scope: *execution.Scope) !void {
     const arena = memory.allocator();
+    var block_scratch = std.heap.ArenaAllocator.init(scratch_budget.allocator());
+    defer block_scratch.deinit();
     const owned_sorts = try arena.dupe(search.SortSpec, sorts);
     const segments = try arena.alloc([]const Block, reader.segments.len);
     const context = field_order_mod.Context{ .sorts = sorts };
@@ -130,6 +133,7 @@ fn buildBounded(reader: Snapshot, owned: *Data, memory: *memory_mod.Budget, sort
         const blocks = try arena.alloc(Block, block_count);
         output.* = blocks;
         for (blocks, 0..) |*block, block_id| {
+            _ = block_scratch.reset(.retain_capacity);
             const begin: u32 = @intCast(block_id * block_docs);
             const end: u32 = @intCast(@min(@as(usize, begin) + block_docs, segment.meta.num_docs));
             block.* = .{ .last_doc = end - 1 };
@@ -144,7 +148,7 @@ fn buildBounded(reader: Snapshot, owned: *Data, memory: *memory_mod.Budget, sort
                         const selected = try (try numeric_cursors[index].?.row(doc_id)).select(sort.selector);
                         value.* = .{ .present = selected != null, .encoded = selected orelse 0 };
                     } else {
-                        const selected = try (try segment.stringRow(sort.field, doc_id)).select(sort.selector);
+                        const selected = try (try segment.stringRow(sort.field, doc_id)).select(block_scratch.allocator(), sort.selector);
                         value.* = .{ .present = selected != null, .encoded = 0, .text = selected orelse "" };
                     }
                 }

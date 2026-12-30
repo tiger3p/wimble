@@ -65,12 +65,13 @@ Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레�
 
 ---
 
-## 현재 범위와 한계 (`v0.2.0`)
+## 현재 범위와 한계 (`v0.2.1`)
 
-아직 `0.2.0` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
+아직 `0.2.1` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
 
 - **포맷과 API 변경 가능성**: `v1.0.0` 전까지는 온디스크 세그먼트 포맷과 공개 Zig API가 바뀔 수 있습니다.
 - **단일 샤드 전용**: 복제, 합의, 라우팅, 네트워크 서버 기능은 상위 계층에 맡깁니다.
+- **메모리 상주 벡터 그래프**: 역색인, 원문 저장소, 전 컬럼·공간 KD-트리·COW 오버레이·필터 인덱스는 모두 `mmap` 없는 위치 기반 블록 페이징(`Directory.paged_blocks`)을 지원하지만, 활성 벡터 컬럼과 HNSW 그래프는 지연 시간을 위해 RAM 상주형으로 동작합니다.
 - **Zig 버전**: 현재 **Zig `0.17.1`**([`mise.toml`](mise.toml)) 기준으로 빌드하고 테스트합니다.
 - **대규모 디스크 I/O 구간**: 850개 이상의 테스트와 위키·벡터 데이터로 검증하고 있지만([`docs/benchmarks.ko.md`](docs/benchmarks.ko.md)), 수억 건 규모로 RAM을 크게 넘는 디스크 I/O 환경은 더 많은 실전 검증이 필요합니다.
 - **`bmo-ko` 선택 사용 시**: 기본 `wimble` 패키지는 100% 순수 Zig(C 의존성 0)입니다. `-Dbmo_ko=true`를 켤 때만 [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko)를 lazy 의존성으로 받아 프리빌드 `libbmo`를 링크합니다(`libc`도 이때만 필요).
@@ -84,7 +85,7 @@ Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레�
 **Zig `0.17.1`**이 필요합니다.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.0
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.1
 ```
 
 `build.zig`에 모듈을 연결합니다:

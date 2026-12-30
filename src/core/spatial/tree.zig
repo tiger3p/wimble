@@ -130,6 +130,15 @@ pub fn build(a: A, spec: Spec, rows: []const []const []const u8, options: Option
 }
 /// Sparse input for indexes whose physical document IDs are not dense (column deltas).
 pub const Point = struct { doc: u32, value: []const u8 };
+pub const ValuePoint = struct {
+    doc: u32,
+    ordinal: u32,
+    bytes: [128]u8 = undefined,
+    len: u8,
+    pub inline fn slice(self: *const ValuePoint) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
 pub fn buildPoints(a: A, spec: Spec, docs: u32, points: []const Point, options: Options) ![]u8 {
     return buildInput(true, a, spec, docs, points, options);
 }
@@ -280,6 +289,11 @@ const Builder = struct {
     }
 };
 pub const Reader = struct {
+    const max_tuple_bytes = 128;
+    const max_point_stride = max_tuple_bytes + 8;
+    const max_node_stride = 16 + 2 * max_tuple_bytes;
+
+    source: formats_mod.ByteSource = .{ .slice = &.{} },
     image: []const u8,
     spec: Spec,
     docs: u32,
@@ -289,44 +303,132 @@ pub const Reader = struct {
     point_stride: usize,
     inverse_offset: usize,
     node_offset: usize,
+
     /// Header-only decoding of immutable bytes validated by the column reader.
     pub fn init(image: []const u8) !Reader {
-        if (image.len < head or !std.mem.eql(u8, image[0..4], "WMP1") or std.mem.readInt(u16, image[4..6], .little) != 1) return error.CorruptFile;
-        const spec = Spec{ .dimensions = image[6], .bytes_per_axis = image[7] & 127, .prefix = image[7] & 128 != 0 };
+        return initSource(.fromSlice(image));
+    }
+
+    pub fn initSource(source: formats_mod.ByteSource) !Reader {
+        const total = std.math.cast(usize, source.len()) orelse return error.CorruptFile;
+        if (total < head) return error.CorruptFile;
+        var hdr: [head]u8 = undefined;
+        try source.readExact(0, &hdr);
+        if (!std.mem.eql(u8, hdr[0..4], "WMP1") or std.mem.readInt(u16, hdr[4..6], .little) != 1) return error.CorruptFile;
+        const spec = Spec{ .dimensions = hdr[6], .bytes_per_axis = hdr[7] & 127, .prefix = hdr[7] & 128 != 0 };
         if (!validSpec(spec)) return error.CorruptFile;
         const tuple_bytes = @as(usize, spec.dimensions) * spec.bytes_per_axis;
-        const count = get(image, 12);
-        const nodes = get(image, 16);
+        const count = get(&hdr, 12);
+        const nodes = get(&hdr, 16);
         const inverse_offset = std.math.add(usize, head, std.math.mul(usize, count, tuple_bytes + 8) catch return error.CorruptFile) catch return error.CorruptFile;
         const node_offset = std.math.add(usize, inverse_offset, std.math.mul(usize, count, 4) catch return error.CorruptFile) catch return error.CorruptFile;
         const end = std.math.add(usize, node_offset, std.math.mul(usize, nodes, 16 + 2 * tuple_bytes) catch return error.CorruptFile) catch return error.CorruptFile;
-        if (end != image.len or (count == 0) != (nodes == 0) or @as(u64, nodes) > @as(u64, count) * 2) return error.CorruptFile;
-        return .{ .image = image, .spec = spec, .docs = get(image, 8), .count = count, .nodes = nodes, .tuple_bytes = tuple_bytes, .point_stride = tuple_bytes + 8, .inverse_offset = inverse_offset, .node_offset = node_offset };
+        if (end != total or (count == 0) != (nodes == 0) or @as(u64, nodes) > @as(u64, count) * 2) return error.CorruptFile;
+        return .{
+            .source = source,
+            .image = source.sliceOrNull() orelse &.{},
+            .spec = spec,
+            .docs = get(&hdr, 8),
+            .count = count,
+            .nodes = nodes,
+            .tuple_bytes = tuple_bytes,
+            .point_stride = tuple_bytes + 8,
+            .inverse_offset = inverse_offset,
+            .node_offset = node_offset,
+        };
     }
-    fn point(self: Reader, index: usize) []const u8 {
-        return self.image[head + index * self.point_stride ..][0..self.point_stride];
+
+    inline fn sliceBytes(self: Reader) ?[]const u8 {
+        if (self.source == .file) return null;
+        return if (self.source.slice.len != 0) self.source.slice else self.image;
     }
-    fn node(self: Reader, index: usize) []const u8 {
-        return self.image[self.node_offset + index * (16 + 2 * self.tuple_bytes) ..][0 .. 16 + 2 * self.tuple_bytes];
+
+    inline fn readPoint(self: Reader, index: usize, buf: *[max_point_stride]u8) error{CorruptFile}![]const u8 {
+        const off = head + index * self.point_stride;
+        if (self.sliceBytes()) |img| return img[off..][0..self.point_stride];
+        self.source.readExact(off, buf[0..self.point_stride]) catch return error.CorruptFile;
+        return buf[0..self.point_stride];
     }
-    pub fn pointOrdinal(self: Reader, ordinal: usize) Point {
-        return self.pointAt(get(self.image, self.inverse_offset + ordinal * 4));
+
+    inline fn readPointBatch(self: Reader, start: usize, batch_count: usize, buf: *[leaf_size * max_point_stride]u8) error{CorruptFile}![]const u8 {
+        std.debug.assert(batch_count <= leaf_size);
+        const bytes = batch_count * self.point_stride;
+        const off = head + start * self.point_stride;
+        if (self.sliceBytes()) |img| return img[off..][0..bytes];
+        self.source.readExact(off, buf[0..bytes]) catch return error.CorruptFile;
+        return buf[0..bytes];
     }
-    pub fn pointAt(self: Reader, index: usize) Point {
-        const p = self.point(index);
-        return .{ .doc = get(p, 0), .value = p[8..] };
+
+    inline fn readInverse(self: Reader, ordinal: usize) error{CorruptFile}!u32 {
+        const off = self.inverse_offset + ordinal * 4;
+        if (self.sliceBytes()) |img| return get(img, off);
+        return self.source.readU32(off) catch return error.CorruptFile;
     }
+
+    pub fn pointAtValue(self: Reader, index: usize) error{CorruptFile}!ValuePoint {
+        if (index >= self.count) return error.CorruptFile;
+        var pbuf: [max_point_stride]u8 = undefined;
+        const p = try self.readPoint(index, &pbuf);
+        var out = ValuePoint{ .doc = get(p, 0), .ordinal = get(p, 4), .len = @intCast(self.tuple_bytes) };
+        @memcpy(out.bytes[0..self.tuple_bytes], p[8 .. 8 + self.tuple_bytes]);
+        return out;
+    }
+
+    pub fn pointOrdinalValue(self: Reader, ordinal: usize) error{CorruptFile}!ValuePoint {
+        if (ordinal >= self.count) return error.CorruptFile;
+        const idx = try self.readInverse(ordinal);
+        return self.pointAtValue(idx);
+    }
+
+    const TraverseScratch = struct {
+        node_buf: [max_node_stride]u8 = undefined,
+        batch_buf: [leaf_size * max_point_stride]u8 = undefined,
+    };
+
+    inline fn sliceBytesFast(self: Reader) []const u8 {
+        return if (self.source.slice.len != 0) self.source.slice else self.image;
+    }
+
+    inline fn readNodeMode(self: Reader, comptime is_paged: bool, index: usize, buf: if (is_paged) *[max_node_stride]u8 else void) error{CorruptFile}![]const u8 {
+        const stride = 16 + 2 * self.tuple_bytes;
+        const off = self.node_offset + index * stride;
+        if (!is_paged) return self.sliceBytesFast()[off..][0..stride];
+        self.source.readExact(off, buf[0..stride]) catch return error.CorruptFile;
+        return buf[0..stride];
+    }
+
+    inline fn readPointBatchMode(self: Reader, comptime is_paged: bool, start: usize, batch_count: usize, buf: if (is_paged) *[leaf_size * max_point_stride]u8 else void) error{CorruptFile}![]const u8 {
+        std.debug.assert(batch_count <= leaf_size);
+        const bytes = batch_count * self.point_stride;
+        const off = head + start * self.point_stride;
+        if (!is_paged) return self.sliceBytesFast()[off..][0..bytes];
+        self.source.readExact(off, buf[0..bytes]) catch return error.CorruptFile;
+        return buf[0..bytes];
+    }
+
     /// Proves cell bounds and ordinal bijection before an optional payload index is queried.
     pub fn validateStructure(self: Reader) !void {
-        for (0..self.count) |i| {
-            try execution.charge(1);
-            const p = self.point(i);
-            const ordinal = get(p, 4);
-            if (get(p, 0) >= self.docs or ordinal >= self.count or get(self.image, self.inverse_offset + @as(usize, ordinal) * 4) != i) return error.CorruptFile;
+        var batch_buf: [leaf_size * max_point_stride]u8 = undefined;
+        var base_i: usize = 0;
+        while (base_i < self.count) {
+            const chunk: usize = @min(@as(usize, leaf_size), self.count - base_i);
+            const batch = try self.readPointBatch(base_i, chunk, &batch_buf);
+            for (0..chunk) |local| {
+                const i = base_i + local;
+                try execution.charge(1);
+                const p = batch[local * self.point_stride ..][0..self.point_stride];
+                const ordinal = get(p, 4);
+                if (get(p, 0) >= self.docs or ordinal >= self.count or (try self.readInverse(ordinal)) != i) return error.CorruptFile;
+            }
+            base_i += chunk;
         }
         if (self.count != 0) {
             var next: u32 = 0;
-            try self.validateNode(&next, 0, self.count, 0);
+            if (self.source == .file) {
+                try self.validateNode(true, &next, 0, self.count, 0, &batch_buf);
+            } else {
+                try self.validateNode(false, &next, 0, self.count, 0, {});
+            }
             if (next != self.nodes) return error.CorruptFile;
         }
     }
@@ -339,18 +441,26 @@ pub const Reader = struct {
     }
     pub fn countUpper(self: Reader, low: []const u8, high: []const u8) TraverseError!u64 {
         try self.validateBox(low, high);
-        return if (self.nodes == 0) 0 else try self.countNode(false, 0, low, high, 0);
+        if (self.nodes == 0) return 0;
+        if (self.source == .file) return self.countPaged(false, low, high);
+        return self.countNode(false, false, 0, low, high, 0, {});
     }
     /// Exact point count, not distinct document count. Complete cells reuse
     /// validated counts; boundary leaves test actual values. A consumer needs
     /// its own document bijection proof before treating this as a doc count.
     pub fn countExact(self: Reader, low: []const u8, high: []const u8) TraverseError!u64 {
         try self.validateBox(low, high);
-        return if (self.nodes == 0) 0 else try self.countNode(true, 0, low, high, 0);
+        if (self.nodes == 0) return 0;
+        if (self.source == .file) return self.countPaged(true, low, high);
+        return self.countNode(false, true, 0, low, high, 0, {});
     }
-    fn countNode(self: Reader, comptime exact: bool, id: u32, low: []const u8, high: []const u8, depth: usize) TraverseError!u64 {
+    noinline fn countPaged(self: Reader, comptime exact: bool, low: []const u8, high: []const u8) TraverseError!u64 {
+        var scratch: TraverseScratch = undefined;
+        return self.countNode(true, exact, 0, low, high, 0, &scratch);
+    }
+    fn countNode(self: Reader, comptime is_paged: bool, comptime exact: bool, id: u32, low: []const u8, high: []const u8, depth: usize, scratch: if (is_paged) *TraverseScratch else void) TraverseError!u64 {
         if (depth > 32 or id >= self.nodes) return error.CorruptFile;
-        const n = self.node(id);
+        const n = try self.readNodeMode(is_paged, id, if (is_paged) &scratch.node_buf else {});
         var inside = true;
         for (0..self.spec.dimensions) |axis| {
             try execution.charge(1);
@@ -364,15 +474,16 @@ pub const Reader = struct {
         if (get(n, 8) == absent) {
             const start = get(n, 0);
             const count = get(n, 4);
-            if (start > self.count or count > self.count - start) return error.CorruptFile;
+            if (start > self.count or count > self.count - start or count > leaf_size) return error.CorruptFile;
+            const batch = try self.readPointBatchMode(is_paged, start, count, if (is_paged) &scratch.batch_buf else {});
             var matches: u64 = 0;
-            for (start..start + count) |i| {
+            for (0..count) |local| {
                 try execution.charge(1);
-                const candidate = self.pointAt(i);
+                const p = batch[local * self.point_stride ..][0..self.point_stride];
                 var included = true;
                 for (0..self.spec.dimensions) |axis| {
                     const at = axis * self.spec.bytes_per_axis;
-                    const value = candidate.value[at..][0..self.spec.bytes_per_axis];
+                    const value = p[8 + at ..][0..self.spec.bytes_per_axis];
                     if (std.mem.order(u8, value, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, value, high[at..][0..self.spec.bytes_per_axis]) == .gt) {
                         included = false;
                         break;
@@ -382,15 +493,23 @@ pub const Reader = struct {
             }
             return matches;
         }
-        return try self.countNode(exact, get(n, 8), low, high, depth + 1) + try self.countNode(exact, get(n, 12), low, high, depth + 1);
+        const left_id = get(n, 8);
+        const right_id = get(n, 12);
+        return try self.countNode(is_paged, exact, left_id, low, high, depth + 1, scratch) + try self.countNode(is_paged, exact, right_id, low, high, depth + 1, scratch);
     }
     pub fn intersectDocs(self: Reader, low: []const u8, high: []const u8, visitor: anytype) (TraverseError || error{OutOfMemory})!void {
         try self.validateBox(low, high);
-        if (self.nodes != 0) try self.visitDocs(0, low, high, visitor, 0);
+        if (self.nodes == 0) return;
+        if (self.source == .file) return self.intersectDocsPaged(low, high, visitor);
+        try self.visitDocs(false, 0, low, high, visitor, 0, {});
     }
-    fn visitDocs(self: Reader, id: u32, low: []const u8, high: []const u8, visitor: anytype, depth: usize) (TraverseError || error{OutOfMemory})!void {
+    noinline fn intersectDocsPaged(self: Reader, low: []const u8, high: []const u8, visitor: anytype) (TraverseError || error{OutOfMemory})!void {
+        var scratch: TraverseScratch = undefined;
+        try self.visitDocs(true, 0, low, high, visitor, 0, &scratch);
+    }
+    fn visitDocs(self: Reader, comptime is_paged: bool, id: u32, low: []const u8, high: []const u8, visitor: anytype, depth: usize, scratch: if (is_paged) *TraverseScratch else void) (TraverseError || error{OutOfMemory})!void {
         if (depth > 32 or id >= self.nodes) return error.CorruptFile;
-        const n = self.node(id);
+        const n = try self.readNodeMode(is_paged, id, if (is_paged) &scratch.node_buf else {});
         const start = get(n, 0);
         const count = get(n, 4);
         if (start > self.count or count > self.count - start) return error.CorruptFile;
@@ -404,66 +523,89 @@ pub const Reader = struct {
             if (std.mem.order(u8, l, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, h, high[at..][0..self.spec.bytes_per_axis]) == .gt) inside = false;
         }
         if (inside or get(n, 8) == absent) {
-            for (start..start + count) |i| {
-                try execution.charge(1);
-                const p = self.pointAt(i);
-                var matches = true;
-                if (!inside) for (0..self.spec.dimensions) |axis| {
-                    const at = axis * self.spec.bytes_per_axis;
-                    const value = p.value[at..][0..self.spec.bytes_per_axis];
-                    if (std.mem.order(u8, value, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, value, high[at..][0..self.spec.bytes_per_axis]) == .gt) {
-                        matches = false;
-                        break;
+            var offset: usize = 0;
+            while (offset < count) {
+                const chunk: usize = @min(@as(usize, leaf_size), count - offset);
+                const batch = try self.readPointBatchMode(is_paged, start + offset, chunk, if (is_paged) &scratch.batch_buf else {});
+                for (0..chunk) |local| {
+                    try execution.charge(1);
+                    const p = batch[local * self.point_stride ..][0..self.point_stride];
+                    var matches = true;
+                    if (!inside) for (0..self.spec.dimensions) |axis| {
+                        const at = axis * self.spec.bytes_per_axis;
+                        const value = p[8 + at ..][0..self.spec.bytes_per_axis];
+                        if (std.mem.order(u8, value, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, value, high[at..][0..self.spec.bytes_per_axis]) == .gt) {
+                            matches = false;
+                            break;
+                        }
+                    };
+                    if (matches) {
+                        const doc = get(p, 0);
+                        if (doc >= self.docs) return error.CorruptFile;
+                        try visitor.visit(doc);
                     }
-                };
-                if (matches) {
-                    if (p.doc >= self.docs) return error.CorruptFile;
-                    try visitor.visit(p.doc);
                 }
+                offset += chunk;
             }
             return;
         }
-        try self.visitDocs(get(n, 8), low, high, visitor, depth + 1);
-        try self.visitDocs(get(n, 12), low, high, visitor, depth + 1);
+        const left_id = get(n, 8);
+        const right_id = get(n, 12);
+        try self.visitDocs(is_paged, left_id, low, high, visitor, depth + 1, scratch);
+        try self.visitDocs(is_paged, right_id, low, high, visitor, depth + 1, scratch);
     }
     /// Allocation-free bijection/cell validation against the authoritative column.
     pub fn validate(self: Reader, column: anytype) !void {
-        if (self.docs != column.docs or self.count != column.value_addresses.len / 8 - 1) return error.CorruptFile;
-        for (0..self.count) |i| {
-            try execution.charge(self.tuple_bytes + 1);
-            const p = self.point(i);
-            const doc = get(p, 0);
-            const ordinal = get(p, 4);
-            if (doc >= self.docs or ordinal >= self.count or get(self.image, self.inverse_offset + @as(usize, ordinal) * 4) != i) return error.CorruptFile;
-            const start = formats_mod.getU64(column.doc_addresses, @as(usize, doc) * 8);
-            const end = formats_mod.getU64(column.doc_addresses, (@as(usize, doc) + 1) * 8);
-            if (ordinal < start or ordinal >= end) return error.CorruptFile;
-            const row = try column.row(doc);
-            const source = self.spec.coordinates(try row.at(@intCast(ordinal - start))) catch return error.CorruptFile;
-            if (!std.mem.eql(u8, p[8..], source)) return error.CorruptFile;
+        if (self.docs != column.docs or self.count != column.valueCount()) return error.CorruptFile;
+        var batch_buf: [leaf_size * max_point_stride]u8 = undefined;
+        var coord_buf: [max_tuple_bytes]u8 = undefined;
+        var base_i: usize = 0;
+        while (base_i < self.count) {
+            const chunk: usize = @min(@as(usize, leaf_size), self.count - base_i);
+            const batch = try self.readPointBatch(base_i, chunk, &batch_buf);
+            for (0..chunk) |local| {
+                const i = base_i + local;
+                try execution.charge(self.tuple_bytes + 1);
+                const p = batch[local * self.point_stride ..][0..self.point_stride];
+                const doc = get(p, 0);
+                const ordinal = get(p, 4);
+                if (doc >= self.docs or ordinal >= self.count or (try self.readInverse(ordinal)) != i) return error.CorruptFile;
+                const range = try column.docRange(doc);
+                if (ordinal < range.start or ordinal >= range.end) return error.CorruptFile;
+                const row = try column.row(doc);
+                const source = try row.readCoordinates(@intCast(ordinal - range.start), self.spec, &coord_buf);
+                if (!std.mem.eql(u8, p[8 .. 8 + self.tuple_bytes], source)) return error.CorruptFile;
+            }
+            base_i += chunk;
         }
         if (self.count == 0) return;
         var next: u32 = 0;
-        try self.validateNode(&next, 0, self.count, 0);
+        if (self.source == .file) {
+            try self.validateNode(true, &next, 0, self.count, 0, &batch_buf);
+        } else {
+            try self.validateNode(false, &next, 0, self.count, 0, {});
+        }
         if (next != self.nodes) return error.CorruptFile;
     }
-    fn validateNode(self: Reader, next: *u32, start: u32, count: u32, depth: usize) anyerror!void {
+    fn validateNode(self: Reader, comptime is_paged: bool, next: *u32, start: u32, count: u32, depth: usize, leaf_batch_buf: if (is_paged) *[leaf_size * max_point_stride]u8 else void) anyerror!void {
         if (depth > 32 or next.* >= self.nodes or count == 0) return error.CorruptFile;
         try execution.charge(1 + self.tuple_bytes);
-        const n = self.node(next.*);
+        var node_buf: if (is_paged) [max_node_stride]u8 else void = undefined;
+        const n = try self.readNodeMode(is_paged, next.*, if (is_paged) &node_buf else {});
         next.* += 1;
         if (get(n, 0) != start or get(n, 4) != count) return error.CorruptFile;
         const low = n[16..][0..self.tuple_bytes];
-        const high = n[16 + self.tuple_bytes ..];
+        const high = n[16 + self.tuple_bytes ..][0..self.tuple_bytes];
         if (count <= leaf_size) {
             if (get(n, 8) != absent or get(n, 12) != absent) return error.CorruptFile;
+            const batch = try self.readPointBatchMode(is_paged, start, count, leaf_batch_buf);
             for (0..self.spec.dimensions) |axis| {
                 const at = axis * self.spec.bytes_per_axis;
-                var actual_low = self.point(start)[8 + at ..][0..self.spec.bytes_per_axis];
+                var actual_low = batch[8 + at ..][0..self.spec.bytes_per_axis];
                 var actual_high = actual_low;
-                for (start..start + count) |i| {
+                for (0..count) |local| {
                     try execution.charge(self.spec.bytes_per_axis);
-                    const value = self.point(i)[8 + at ..][0..self.spec.bytes_per_axis];
+                    const value = batch[local * self.point_stride + 8 + at ..][0..self.spec.bytes_per_axis];
                     if (std.mem.order(u8, value, actual_low) == .lt) actual_low = value;
                     if (std.mem.order(u8, value, actual_high) == .gt) actual_high = value;
                 }
@@ -472,12 +614,14 @@ pub const Reader = struct {
         } else {
             if (get(n, 8) != next.*) return error.CorruptFile;
             if (next.* >= self.nodes) return error.CorruptFile;
-            const left = self.node(next.*);
-            try self.validateNode(next, start, count / 2, depth + 1);
+            var left_buf: if (is_paged) [max_node_stride]u8 else void = undefined;
+            const left = try self.readNodeMode(is_paged, next.*, if (is_paged) &left_buf else {});
+            try self.validateNode(is_paged, next, start, count / 2, depth + 1, leaf_batch_buf);
             if (get(n, 12) != next.*) return error.CorruptFile;
             if (next.* >= self.nodes) return error.CorruptFile;
-            const right = self.node(next.*);
-            try self.validateNode(next, start + count / 2, count - count / 2, depth + 1);
+            var right_buf: if (is_paged) [max_node_stride]u8 else void = undefined;
+            const right = try self.readNodeMode(is_paged, next.*, if (is_paged) &right_buf else {});
+            try self.validateNode(is_paged, next, start + count / 2, count - count / 2, depth + 1, leaf_batch_buf);
             const split = (depth % self.spec.dimensions) * self.spec.bytes_per_axis;
             if (std.mem.order(u8, left[16 + self.tuple_bytes + split ..][0..self.spec.bytes_per_axis], right[16 + split ..][0..self.spec.bytes_per_axis]) == .gt) return error.CorruptFile;
             for (0..self.spec.dimensions) |axis| {
@@ -494,11 +638,17 @@ pub const Reader = struct {
     pub fn intersect(self: Reader, low: []const u8, high: []const u8, bits: []u8) TraverseError!void {
         if (bits.len != presence_mod.maskBytes(self.docs)) return error.InvalidQuery;
         try self.validateBox(low, high);
-        if (self.nodes != 0) try self.visit(0, low, high, bits, 0);
+        if (self.nodes == 0) return;
+        if (self.source == .file) return self.intersectPaged(low, high, bits);
+        try self.visit(false, 0, low, high, bits, 0, {});
     }
-    fn visit(self: Reader, id: u32, low: []const u8, high: []const u8, bits: []u8, depth: usize) TraverseError!void {
+    noinline fn intersectPaged(self: Reader, low: []const u8, high: []const u8, bits: []u8) TraverseError!void {
+        var scratch: TraverseScratch = undefined;
+        try self.visit(true, 0, low, high, bits, 0, &scratch);
+    }
+    fn visit(self: Reader, comptime is_paged: bool, id: u32, low: []const u8, high: []const u8, bits: []u8, depth: usize, scratch: if (is_paged) *TraverseScratch else void) TraverseError!void {
         if (depth > 32 or id >= self.nodes) return error.CorruptFile;
-        const n = self.node(id);
+        const n = try self.readNodeMode(is_paged, id, if (is_paged) &scratch.node_buf else {});
         const start = get(n, 0);
         const count = get(n, 4);
         if (start > self.count or count > self.count - start) return error.CorruptFile;
@@ -512,29 +662,37 @@ pub const Reader = struct {
             if (std.mem.order(u8, cell_low, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, cell_high, high[at..][0..self.spec.bytes_per_axis]) == .gt) inside = false;
         }
         if (inside or get(n, 8) == absent) {
-            for (start..start + count) |i| {
-                try execution.charge(1);
-                const p = self.point(i);
-                if (!inside) {
-                    var matches = true;
-                    for (0..self.spec.dimensions) |axis| {
-                        try execution.charge(self.spec.bytes_per_axis);
-                        const at = axis * self.spec.bytes_per_axis;
-                        const value = p[8 + at ..][0..self.spec.bytes_per_axis];
-                        if (std.mem.order(u8, value, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, value, high[at..][0..self.spec.bytes_per_axis]) == .gt) {
-                            matches = false;
-                            break;
+            var offset: usize = 0;
+            while (offset < count) {
+                const chunk: usize = @min(@as(usize, leaf_size), count - offset);
+                const batch = try self.readPointBatchMode(is_paged, start + offset, chunk, if (is_paged) &scratch.batch_buf else {});
+                for (0..chunk) |local| {
+                    try execution.charge(1);
+                    const p = batch[local * self.point_stride ..][0..self.point_stride];
+                    if (!inside) {
+                        var matches = true;
+                        for (0..self.spec.dimensions) |axis| {
+                            try execution.charge(self.spec.bytes_per_axis);
+                            const at = axis * self.spec.bytes_per_axis;
+                            const value = p[8 + at ..][0..self.spec.bytes_per_axis];
+                            if (std.mem.order(u8, value, low[at..][0..self.spec.bytes_per_axis]) == .lt or std.mem.order(u8, value, high[at..][0..self.spec.bytes_per_axis]) == .gt) {
+                                matches = false;
+                                break;
+                            }
                         }
+                        if (!matches) continue;
                     }
-                    if (!matches) continue;
+                    const doc = get(p, 0);
+                    if (doc >= self.docs) return error.CorruptFile;
+                    presence_mod.set(bits, doc);
                 }
-                const doc = get(p, 0);
-                if (doc >= self.docs) return error.CorruptFile;
-                presence_mod.set(bits, doc);
+                offset += chunk;
             }
         } else {
-            try self.visit(get(n, 8), low, high, bits, depth + 1);
-            try self.visit(get(n, 12), low, high, bits, depth + 1);
+            const left_id = get(n, 8);
+            const right_id = get(n, 12);
+            try self.visit(is_paged, left_id, low, high, bits, depth + 1, scratch);
+            try self.visit(is_paged, right_id, low, high, bits, depth + 1, scratch);
         }
     }
 };
@@ -573,9 +731,9 @@ test "spatial tree single dimension large scalar ranges fit bounded build work" 
         const tree = try Reader.init(image);
         try tree.validateStructure();
         for (points, 0..) |point, ordinal| {
-            const restored = tree.pointOrdinal(ordinal);
+            const restored = try tree.pointOrdinalValue(ordinal);
             try std.testing.expectEqual(point.doc, restored.doc);
-            try std.testing.expectEqualSlices(u8, point.value, restored.value);
+            try std.testing.expectEqualSlices(u8, point.value, restored.slice());
         }
         for ([_][2]u64{ .{ 0, 256 }, .{ 0, 0 }, .{ 5, 5 }, .{ 7, 31 }, .{ 256, 256 }, .{ 257, 300 } }) |range| {
             var low: [8]u8 = undefined;
@@ -611,11 +769,11 @@ test "spatial scalar radix widths allocation and explicit limits" {
             defer alloc.free(image);
             const reader = try Reader.init(image);
             try reader.validateStructure();
-            for (1..reader.count) |i| try std.testing.expect(std.mem.order(u8, reader.pointAt(i - 1).value, reader.pointAt(i).value) != .gt);
+            for (1..reader.count) |i| try std.testing.expect(std.mem.order(u8, (try reader.pointAtValue(i - 1)).slice(), (try reader.pointAtValue(i)).slice()) != .gt);
             for (input, 0..) |point, ordinal| {
-                const restored = reader.pointOrdinal(ordinal);
+                const restored = try reader.pointOrdinalValue(ordinal);
                 try std.testing.expectEqual(point.doc, restored.doc);
-                try std.testing.expectEqualSlices(u8, point.value, restored.value);
+                try std.testing.expectEqualSlices(u8, point.value, restored.slice());
             }
         }
     };

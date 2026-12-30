@@ -955,8 +955,11 @@ pub const Builder = struct {
             var start: usize = 0;
             while (start < payload.tree.count) {
                 var end = start + 1;
-                const key = payload.tree.pointAt(start).value;
-                while (end < payload.tree.count and end - start < chunk_cap and std.mem.eql(u8, key, payload.tree.pointAt(end).value)) : (end += 1) {}
+                const key_pt = try payload.tree.pointAtValue(start);
+                while (end < payload.tree.count and end - start < chunk_cap) : (end += 1) {
+                    const next_pt = try payload.tree.pointAtValue(end);
+                    if (!std.mem.eql(u8, key_pt.slice(), next_pt.slice())) break;
+                }
                 if (previous) |prior| {
                     self.epoch +%= 1;
                     if (self.epoch == 0) {
@@ -965,7 +968,7 @@ pub const Builder = struct {
                     }
                     block.clearRetainingCapacity();
                     for (prior.start..end) |index| {
-                        const doc = payload.tree.pointAt(index).doc;
+                        const doc = (try payload.tree.pointAtValue(index)).doc;
                         if (!self.nodes[doc].isPresent() or self.seen[doc] == self.epoch) continue;
                         self.seen[doc] = self.epoch;
                         try block.append(self.allocator, doc);

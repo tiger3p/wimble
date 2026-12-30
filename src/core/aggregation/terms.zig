@@ -46,8 +46,8 @@ pub const OrdinalAccumulator = struct {
         return .{ .entries = entries };
     }
 
-    pub fn collect(self: *OrdinalAccumulator, collector: *Collector, column: strings_mod.Field, doc: u32) !void {
-        try self.collectCore(.dynamic, collector, column, doc, {});
+    pub fn collect(self: *OrdinalAccumulator, scratch: std.mem.Allocator, collector: *Collector, column: strings_mod.Field, doc: u32) !void {
+        try self.collectCore(.dynamic, scratch, collector, column, doc, {});
     }
 
     /// Match-all owns candidate movement here. The reader supplies one local
@@ -56,6 +56,7 @@ pub const OrdinalAccumulator = struct {
         self: *OrdinalAccumulator,
         comptime scoped: bool,
         comptime check_deleted: bool,
+        scratch: std.mem.Allocator,
         collector: *Collector,
         column: strings_mod.Field,
         doc: u32,
@@ -64,12 +65,13 @@ pub const OrdinalAccumulator = struct {
     ) !void {
         if (scoped) try collector.chargePinnedExecution(if (work.*) |*borrowed| borrowed else null, 1);
         if (check_deleted and deleted) return;
-        try self.collectCore(if (scoped) .pinned else .none, collector, column, doc, work);
+        try self.collectCore(if (scoped) .pinned else .none, scratch, collector, column, doc, work);
     }
 
     fn collectCore(
         self: *OrdinalAccumulator,
         comptime mode: WorkMode,
+        scratch: std.mem.Allocator,
         collector: *Collector,
         column: strings_mod.Field,
         doc: u32,
@@ -79,12 +81,17 @@ pub const OrdinalAccumulator = struct {
         try collector.chargeFor(mode, if (mode == .pinned) (if (work.*) |*borrowed| borrowed else null) else {}, 1);
         collector.matched += 1;
         if (ordinals.len() == 0) collector.missing += 1;
+        var stack_buf: [512]u8 = undefined;
         for (0..ordinals.len()) |index| {
             const ordinal = try ordinals.at(index);
             if (ordinal >= self.entries.len) return error.CorruptFile;
             const entry = &self.entries[ordinal];
             if (entry.count == 0) {
-                const text = try column.term(ordinal);
+                const text: []const u8 = if (column.paged != null) blk_p: {
+                    const tlen = try column.termLen(ordinal);
+                    if (tlen <= stack_buf.len) break :blk_p try column.readTermInto(ordinal, &stack_buf);
+                    break :blk_p try column.term(scratch, ordinal);
+                } else try column.term(scratch, ordinal);
                 try collector.chargeFor(mode, if (mode == .pinned) (if (work.*) |*borrowed| borrowed else null) else {}, 1 + text.len);
                 if (mode == .pinned) {
                     const had_borrow = work.* != null;
@@ -103,11 +110,16 @@ pub const OrdinalAccumulator = struct {
         }
     }
 
-    pub fn flush(self: *const OrdinalAccumulator, collector: *Collector, column: strings_mod.Field) !void {
+    pub fn flush(self: *const OrdinalAccumulator, scratch: std.mem.Allocator, collector: *Collector, column: strings_mod.Field) !void {
         var ordinal = self.first;
+        var stack_buf: [512]u8 = undefined;
         while (ordinal != none) {
             const entry = self.entries[ordinal];
-            const text = try column.term(ordinal);
+            const text: []const u8 = if (column.paged != null) blk_p: {
+                const tlen = try column.termLen(ordinal);
+                if (tlen <= stack_buf.len) break :blk_p try column.readTermInto(ordinal, &stack_buf);
+                break :blk_p try column.term(scratch, ordinal);
+            } else try column.term(scratch, ordinal);
             const count = collector.counts.getPtr(text) orelse return error.CorruptFile;
             count.* += @as(u64, entry.count);
             ordinal = entry.next;
@@ -140,12 +152,23 @@ pub const Collector = struct {
         std.debug.assert(self.scope_pinned);
         return self.execution_scope != null;
     }
-    pub fn collectRow(self: *Collector, row: view_mod.BytesRow) !void {
+    pub fn collectRow(self: *Collector, scratch: std.mem.Allocator, row: view_mod.BytesRow) !void {
         try self.charge(1);
         self.matched += 1;
         if (row.len() == 0) self.missing += 1;
+        const is_paged = switch (row) {
+            .stored => |v| v.paged != null,
+            .strings => |v| v.field.paged != null,
+            .overlay => |v| v.paged != null,
+            else => false,
+        };
+        var stack_buf: [512]u8 = undefined;
         for (0..row.len()) |i| {
-            const text = try row.at(i);
+            const text: []const u8 = if (is_paged) blk_p: {
+                const tlen = try row.byteLen(i);
+                if (tlen <= stack_buf.len) break :blk_p try row.readInto(i, &stack_buf);
+                break :blk_p try row.at(scratch, i);
+            } else try row.at(scratch, i);
             try self.charge(1 + text.len);
             try self.addValue(text);
         }

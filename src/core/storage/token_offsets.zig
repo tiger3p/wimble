@@ -103,14 +103,23 @@ pub const Reader = struct {
     fields: u16,
     docs: u32,
     index: usize,
+    receipt: @import("checksum.zig").Receipt = .{ .size = 0, .crc32 = 0 },
     pub fn init(image: []const u8) !Reader {
         if (image.len < header + 16) return error.CorruptFile;
         _ = formats.verifyHeader(image, magic) catch return error.CorruptFile;
-        if (formats.getU16(image, 6) != 1 or std.hash.crc.@"CRC-32/ISO-HDLC".hash(image[0 .. image.len - 4]) != formats.getU32(image, image.len - 4)) return error.CorruptFile;
+        const body_crc = @import("checksum.zig").Crc32.hash(image[0 .. image.len - 4]);
+        if (formats.getU16(image, 6) != 1 or body_crc != formats.getU32(image, image.len - 4)) return error.CorruptFile;
         const docs = formats.getU32(image, image.len - 8);
         const trailing = (@as(u64, docs) + 1) * 8 + 8;
         if (trailing > image.len - header) return error.CorruptFile;
-        const self = Reader{ .image = image, .fields = formats.getU16(image, 8), .docs = docs, .index = image.len - @as(usize, @intCast(trailing)) };
+        const footer = image[image.len - 4 ..];
+        const self = Reader{
+            .image = image,
+            .fields = formats.getU16(image, 8),
+            .docs = docs,
+            .index = image.len - @as(usize, @intCast(trailing)),
+            .receipt = .{ .size = image.len, .crc32 = @import("checksum.zig").Crc32.extend(body_crc, footer) },
+        };
         if (self.offset(0) != header or self.offset(docs) != self.index) return error.CorruptFile;
         for (0..docs) |d| {
             var it = try self.iterator(@intCast(d));
@@ -123,7 +132,7 @@ pub const Reader = struct {
         }
         return self;
     }
-    pub fn initSource(gpa: A, src: formats.ByteSource) !Reader {
+    pub fn initSource(_: A, src: formats.ByteSource) !Reader {
         if (src == .slice) return init(src.slice);
         const pf = src.file;
         const size = std.math.cast(usize, pf.size) orelse return error.CorruptFile;
@@ -136,18 +145,8 @@ pub const Reader = struct {
         try pf.readExact(size - 8, &tail);
         const docs = formats.getU32(&tail, 0);
         const expected_crc = formats.getU32(&tail, 4);
-        // Stream CRC32 in bounded 64 KiB chunks without mapping the file into RAM.
-        var crc = std.hash.crc.@"CRC-32/ISO-HDLC".init();
-        var chunk: [64 * 1024]u8 = undefined;
-        var pos: u64 = 0;
-        const crc_end: u64 = size - 4;
-        while (pos < crc_end) {
-            const want: usize = @intCast(@min(@as(u64, chunk.len), crc_end - pos));
-            try pf.readExact(pos, chunk[0..want]);
-            crc.update(chunk[0..want]);
-            pos += want;
-        }
-        if (crc.final() != expected_crc) return error.CorruptFile;
+        const body_crc = try src.crc32Range(0, size - 4);
+        if (body_crc != expected_crc) return error.CorruptFile;
         const trailing = (@as(u64, docs) + 1) * 8 + 8;
         if (trailing > size - header) return error.CorruptFile;
         const self = Reader{
@@ -156,19 +155,46 @@ pub const Reader = struct {
             .fields = formats.getU16(&hdr, 8),
             .docs = docs,
             .index = size - @as(usize, @intCast(trailing)),
+            .receipt = .{ .size = size, .crc32 = @import("checksum.zig").Crc32.extend(body_crc, tail[4..8]) },
         };
         if ((try self.offsetChecked(0)) != header or (try self.offsetChecked(docs)) != self.index) return error.CorruptFile;
+        // Stream-validate document offset records and entries with zero heap allocations.
+        var prev_term_buf: [formats.max_term_len]u8 = undefined;
+        var cur_term_buf: [formats.max_term_len]u8 = undefined;
+        var prev_off: u64 = header;
         for (0..docs) |d| {
-            var it = try self.iteratorAlloc(gpa, @intCast(d));
-            defer it.deinit();
-            var previous: ?Entry = null;
-            while (try it.next()) |e| {
-                if (e.field >= self.fields) return error.CorruptFile;
-                if (previous) |p| if (less({}, e, p)) return error.CorruptFile;
-                previous = e;
+            const end_off = try self.offsetChecked(d + 1);
+            if (end_off < prev_off or end_off > self.index) return error.CorruptFile;
+            var pos = prev_off;
+            var has_prev = false;
+            var prev_entry: Entry = undefined;
+            while (pos < end_off) {
+                if (end_off - pos < 18) return error.CorruptFile;
+                var ehdr: [18]u8 = undefined;
+                try pf.readExact(pos, &ehdr);
+                const tlen = formats.getU32(&ehdr, 14);
+                if (tlen > end_off - pos - 18 or tlen > formats.max_term_len) return error.CorruptFile;
+                try pf.readExact(pos + 18, cur_term_buf[0..tlen]);
+                const e = Entry{
+                    .field = formats.getU16(&ehdr, 0),
+                    .position = formats.getU32(&ehdr, 2),
+                    .start = formats.getU32(&ehdr, 6),
+                    .end = formats.getU32(&ehdr, 10),
+                    .term = cur_term_buf[0..tlen],
+                };
+                if (e.start > e.end or e.field >= self.fields or !std.unicode.utf8ValidateSlice(e.term)) return error.CorruptFile;
+                if (has_prev and less({}, e, prev_entry)) return error.CorruptFile;
+                @memcpy(prev_term_buf[0..tlen], e.term);
+                prev_entry = .{ .field = e.field, .position = e.position, .start = e.start, .end = e.end, .term = prev_term_buf[0..tlen] };
+                has_prev = true;
+                pos += 18 + tlen;
             }
+            prev_off = end_off;
         }
         return self;
+    }
+    pub fn integrityReceipt(self: Reader) @import("checksum.zig").Receipt {
+        return self.receipt;
     }
     fn offset(self: Reader, doc: usize) u64 {
         return formats.getU64(self.image, self.index + doc * 8);

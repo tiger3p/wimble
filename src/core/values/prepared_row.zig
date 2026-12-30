@@ -149,7 +149,7 @@ pub const PreparedRow = opaque {
     }
     pub fn jsonEvents(self: *const PreparedRow, index: usize) !json.RowEvents {
         if (!self.data().is_json) return error.NotJsonField;
-        return .{ .mapped = try json.MappedEvents.init(try self.row().value(index), .{}) };
+        return .{ .mapped = try json.MappedEvents.init(try self.row().value(self.data().allocator, index), .{}) };
     }
     pub fn spatialMatch(self: *const PreparedRow, low: []const u8, high: []const u8) !bool {
         const tree = self.data().tree orelse return false;
@@ -181,8 +181,8 @@ test "prepared RAM rows own canonical numeric string and typed bytes" {
     defer labels.release();
     source[0] = 'x';
     try std.testing.expectEqual(@as(usize, 2), labels.row().len());
-    try std.testing.expectEqualStrings("a", try labels.row().value(0));
-    try std.testing.expectEqualStrings("z", try labels.row().value(1));
+    try std.testing.expectEqualStrings("a", try labels.row().value(a, 0));
+    try std.testing.expectEqualStrings("z", try labels.row().value(a, 1));
     const document = try PreparedRow.prepare(a, binding, 2, &.{.{ .field = 2, .value = .{ .json = "{\"a\":3}" } }});
     defer document.release();
     _ = try document.jsonEvents(0);

@@ -60,7 +60,7 @@ pub const Plan = struct {
         a.free(self.data.path);
     }
 
-    pub fn iterator(self: *const Plan, segment: *segment_reader_mod.SegmentReader, doc: u32, fid: u16, budget: anytype) !Iterator {
+    pub fn iterator(self: *const Plan, a: std.mem.Allocator, segment: *segment_reader_mod.SegmentReader, doc: u32, fid: u16, budget: anytype) !Iterator {
         // Reused plans must retain a live cancellation point for missing rows.
         try budget.charge(0);
         const B = @TypeOf(budget);
@@ -70,6 +70,7 @@ pub const Plan = struct {
                     if (scope.start > scope.end or scope.end > scope.bytes.len) return error.CorruptFile;
                     try budget.charge(1 + (scope.end - scope.start));
                     return .{
+                        .allocator = a,
                         .plan = self.data,
                         .row = .empty,
                         .scoped = codec.SliceLeafIterator.init(scope.bytes[scope.start..scope.end]),
@@ -77,13 +78,14 @@ pub const Plan = struct {
                 }
             }
         }
-        return .{ .plan = self.data, .row = try segment.jsonRow(fid, doc, self.data.options) };
+        return .{ .allocator = a, .plan = self.data, .row = try segment.jsonRow(fid, doc, self.data.options) };
     }
 };
 
 /// One row cursor. It copies the small immutable projection descriptor, borrows
 /// its encoded path from request scratch, and borrows snapshot-owned row bytes.
 pub const Iterator = struct {
+    allocator: std.mem.Allocator,
     plan: PlanData,
     row: view_mod.JsonRow,
     index: usize = 0,
@@ -104,7 +106,7 @@ pub const Iterator = struct {
         while (true) {
             if (it.current == null) {
                 if (it.index == it.row.len()) return null;
-                it.current = try it.row.jsonIterator(it.index);
+                it.current = try it.row.jsonIterator(it.allocator, it.index);
                 try budget.charge(1 + it.current.?.events.byteLen());
                 it.index += 1;
             }

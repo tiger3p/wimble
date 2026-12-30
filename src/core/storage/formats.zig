@@ -86,3 +86,7 @@ pub const writeColumns = column_codec.writeColumns;
 pub const ColumnData = column_codec.ColumnData;
 pub const ColumnStreamWriter = column_codec.ColumnStreamWriter;
 pub const ColumnReader = column_codec.ColumnReader;
+
+test {
+    _ = storage_io;
+}

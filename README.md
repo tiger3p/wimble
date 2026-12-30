@@ -65,12 +65,13 @@ At `4t_256m`, Wimble leads on 19/27 queries vs Tantivy (`1t_256m`: 21/27) and 25
 
 ---
 
-## Current boundaries (`v0.2.0`)
+## Current boundaries (`v0.2.1`)
 
 Wimble is still early. Please keep these boundaries in mind before adopting it:
 
 - **Pre-1.0 format and API**: On-disk segment layouts and public Zig APIs may change across `0.x` releases.
 - **Single-shard scope**: Replication, consensus, routing, and network serving are intentionally left to higher layers.
+- **Memory-resident vector graphs**: Text postings, stored fields, columns, COW overlays, spatial KD-trees, and payload filter indexes all support zero-`mmap` positional paging (`Directory.paged_blocks`), whereas active vector columns and HNSW graphs remain RAM-resident for low-latency traversal.
 - **Zig version**: Built and tested on **Zig `0.17.1`** ([`mise.toml`](mise.toml)).
 - **Large disk-bound scale**: Verified against 850+ tests and Wikipedia/vector corpora (see [`docs/benchmarks.md`](docs/benchmarks.md)), while multi-hundred-million-document disk-bound workloads still need more real-world testing.
 - **Optional `bmo-ko`**: The default package is pure Zig with zero C dependencies. Enabling `-Dbmo_ko=true` lazily fetches [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko) and links its prebuilt `libbmo` library (`libc` is only required when opted in).
@@ -84,7 +85,7 @@ Wimble is still early. Please keep these boundaries in mind before adopting it:
 Requires **Zig `0.17.1`**.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.0
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.1
 ```
 
 Wire the module in `build.zig`:

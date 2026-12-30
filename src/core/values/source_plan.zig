@@ -52,7 +52,7 @@ pub const Prepared = opaque {
     pub fn iterator(self: *const Prepared, a: A, segment: *Segment, doc: u32, budget: anytype) !Iterator {
         return switch (self.data().projection) {
             .native => error.InvalidQuery,
-            .json => .{ .json = try (&self.data().projection.json).iterator(segment, doc, self.field(), budget) },
+            .json => .{ .json = try (&self.data().projection.json).iterator(a, segment, doc, self.field(), budget) },
             .spatial => |*plan| .{ .spatial = try plan.iterator(a, segment, doc, self.field(), budget) },
         };
     }

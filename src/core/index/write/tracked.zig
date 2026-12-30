@@ -130,6 +130,7 @@ pub const TrackedWriter = opaque {
         d.writer.segment_owner = .caller;
         d.writer.dir.resources = options.admission;
         d.writer.dir.output_persistence = options.output_persistence;
+        d.writer.dir.paged_blocks = options.paged_blocks;
         if (options.collect_stats) d.writer.stats_collector = &d.pending_stats;
         std.Io.random(io, &d.namespace);
         return @ptrCast(d);

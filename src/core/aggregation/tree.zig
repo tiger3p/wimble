@@ -562,6 +562,12 @@ const Context = struct {
     fn initStates(self: *Context, requests: []const Request) anyerror![]State {
         if (requests.len > self.options.max_nodes -| self.nodes) return error.QueryTooComplex;
         self.nodes += requests.len;
+        const any_paged = self.reader.dir.paged_blocks or blk_pg: {
+            for (self.reader.segments) |*seg| {
+                if (seg.sourceDirectory().paged_blocks) break :blk_pg true;
+            }
+            break :blk_pg false;
+        };
         const states = try self.allocator.alloc(State, requests.len);
         for (states, requests) |*state, *request| {
             try self.charge(1);
@@ -570,7 +576,7 @@ const Context = struct {
             const values = self.plan.values.getPtr(request) orelse return error.InvalidQuery;
             const kind = values.kind;
             const depth = self.plan.request_depth.get(request) orelse 0;
-            if (request.kind == .scripted_metric or request.kind == .top_hits or request.kind == .nested or request.kind == .multi_terms or request.kind == .composite or request.kind == .cardinality or values.program != null or values.source != null) {
+            if (request.kind == .scripted_metric or request.kind == .top_hits or request.kind == .nested or request.kind == .multi_terms or request.kind == .composite or request.kind == .cardinality or values.program != null or values.source != null or (any_paged and (request.kind == .terms or request.kind == .facet))) {
                 self.needs_doc_scratch = true;
             }
             state.* = .{ .request = request, .values = values, .depth = depth, .parent = self.parent, .metric = .{ .kind = kind, .max_work = self.options.max_work, .extended = if (request.kind == .stats) request.kind.stats.extended else false } };
@@ -665,11 +671,16 @@ const Context = struct {
         const segment = &self.reader.segments[seg_ord];
         const col = (try segment.unmodifiedStringColumn(state.request.field)) orelse return;
         const limit = @min(state.ord_counts.len, col.count);
+        var stack_buf: [512]u8 = undefined;
         for (0..limit) |ord| {
             const c = state.ord_counts[ord];
             if (c == 0) continue;
             state.ord_counts[ord] = 0;
-            const term = try col.term(@intCast(ord));
+            const term: []const u8 = if (col.paged != null) blk_p: {
+                const tlen = try col.termLen(@intCast(ord));
+                if (tlen <= stack_buf.len) break :blk_p try col.readTermInto(@intCast(ord), &stack_buf);
+                break :blk_p try col.term(self.docAllocator(), @intCast(ord));
+            } else try col.term(self.docAllocator(), @intCast(ord));
             try self.charge(1 + term.len);
             const bucket = state.terms.get(term) orelse blk: {
                 const owned = try self.allocator.dupe(u8, term);
@@ -708,10 +719,12 @@ const Context = struct {
         for (0..limit) |ord| {
             const c = state.ord_counts[ord];
             if (c == 0) continue;
-            const term = try col.term(@intCast(ord));
-            const next_end = std.math.add(usize, blob_list.items.len, term.len) catch return false;
+            const tlen = try col.termLen(@intCast(ord));
+            const next_end = std.math.add(usize, blob_list.items.len, tlen) catch return false;
             if (next_end > std.math.maxInt(u32)) return false;
-            try blob_list.appendSlice(self.allocator, term);
+            const prev_len = blob_list.items.len;
+            try blob_list.resize(self.allocator, next_end);
+            _ = try col.readTermInto(@intCast(ord), blob_list.items[prev_len..next_end]);
             ends[out_i] = @intCast(next_end);
             docs[out_i] = c;
             out_i += 1;
@@ -793,6 +806,7 @@ const Context = struct {
         const words = (col.count + 63) >> 6;
         const limit = @min(state.card_ord_bits.len, words);
         var stack_buf: [512]u8 = undefined;
+        var term_buf: [512]u8 = undefined;
         for (0..limit) |wi| {
             var w = state.card_ord_bits[wi];
             if (w == 0) continue;
@@ -802,7 +816,11 @@ const Context = struct {
                 w &= w - 1;
                 const ord = (wi << 6) + bit;
                 if (ord >= col.count) break;
-                const term = try col.term(@intCast(ord));
+                const term: []const u8 = if (col.paged != null) blk_cp: {
+                    const tlen = try col.termLen(@intCast(ord));
+                    if (tlen <= term_buf.len) break :blk_cp try col.readTermInto(@intCast(ord), &term_buf);
+                    break :blk_cp try col.term(self.docAllocator(), @intCast(ord));
+                } else try col.term(self.docAllocator(), @intCast(ord));
                 var pos: usize = 0;
                 if (Tuples.appendTextKey(&stack_buf, &pos, false, term)) {
                     try state.cardinality.?.add(self.allocator, stack_buf[0..pos], self);
@@ -853,6 +871,8 @@ const Context = struct {
         const key_alloc = if (bounded) (self.transient_allocator orelse self.allocator) else self.allocator;
         var emitted: usize = 0;
         var stack_buf: [512]u8 = undefined;
+        var t0_buf: [256]u8 = undefined;
+        var t1_buf: [256]u8 = undefined;
         for (0..c0.count) |idx0| {
             const o0: usize = if (s0.desc) (c0.count - 1 - idx0) else idx0;
             const row_off = o0 * c1.count;
@@ -862,11 +882,19 @@ const Context = struct {
                 const cnt = state.comp_counts[row_off + o1];
                 if (cnt == 0) continue;
                 const t0 = t0_opt orelse blk_t0: {
-                    const t = try c0.term(@intCast(o0));
+                    const t: []const u8 = if (c0.paged != null) blk_p0: {
+                        const l0 = try c0.termLen(@intCast(o0));
+                        if (l0 <= t0_buf.len) break :blk_p0 try c0.readTermInto(@intCast(o0), &t0_buf);
+                        break :blk_p0 try c0.term(self.docAllocator(), @intCast(o0));
+                    } else try c0.term(self.docAllocator(), @intCast(o0));
                     t0_opt = t;
                     break :blk_t0 t;
                 };
-                const t1 = try c1.term(@intCast(o1));
+                const t1: []const u8 = if (c1.paged != null) blk_p1: {
+                    const l1 = try c1.termLen(@intCast(o1));
+                    if (l1 <= t1_buf.len) break :blk_p1 try c1.readTermInto(@intCast(o1), &t1_buf);
+                    break :blk_p1 try c1.term(self.docAllocator(), @intCast(o1));
+                } else try c1.term(self.docAllocator(), @intCast(o1));
                 var pos: usize = 0;
                 const key_slice: []const u8 = if (Tuples.appendTextKey(&stack_buf, &pos, s0.desc, t0) and Tuples.appendTextKey(&stack_buf, &pos, s1.desc, t1))
                     stack_buf[0..pos]
@@ -1345,7 +1373,7 @@ const Context = struct {
                 } else {
                     const row = try segment.jsonRow(nfid, doc, nplan.options);
                     for (0..row.len()) |ri| {
-                        const ev = try row.events(ri);
+                        const ev = try row.events(sa, ri);
                         const row_bytes = ev.bytesSlice();
                         try self.charge(1 + row_bytes.len);
                         var matches: std.ArrayList(json_nested_mod.MatchedScope) = .empty;
@@ -1484,7 +1512,12 @@ const Context = struct {
                                     try self.charge(1 + bucket.key.term.len);
                                     try self.bucketDocument(bucket, segment, doc);
                                 } else {
-                                    const term = try column.term(ord);
+                                    var term_buf: [512]u8 = undefined;
+                                    const term: []const u8 = if (column.paged != null) blk_ob: {
+                                        const tlen = try column.termLen(ord);
+                                        if (tlen <= term_buf.len) break :blk_ob try column.readTermInto(ord, &term_buf);
+                                        break :blk_ob try column.term(self.docAllocator(), ord);
+                                    } else try column.term(self.docAllocator(), ord);
                                     try self.charge(1 + term.len);
                                     const bucket = state.terms.get(term) orelse blk: {
                                         const owned = try self.allocator.dupe(u8, term);
@@ -1502,8 +1535,19 @@ const Context = struct {
                 }
                 const ords = try segment.stringRow(fid, doc);
                 if (ords.len() == 0) state.missing += 1;
+                const is_paged = switch (ords) {
+                    .strings => |v| v.field.paged != null,
+                    .overlay => |v| v.paged != null,
+                    else => false,
+                };
+                var row_term_buf: [512]u8 = undefined;
                 for (0..ords.len()) |i| {
-                    try self.textValue(state, segment, doc, try ords.at(i));
+                    const txt: []const u8 = if (is_paged) blk_rt: {
+                        const tlen = try ords.byteLen(i);
+                        if (tlen <= row_term_buf.len) break :blk_rt try ords.readInto(i, &row_term_buf);
+                        break :blk_rt try ords.at(self.docAllocator(), i);
+                    } else try ords.at(self.docAllocator(), i);
+                    try self.textValue(state, segment, doc, txt);
                 }
                 continue;
             }
@@ -1535,7 +1579,7 @@ const Context = struct {
                 for (0..row.len()) |i| try self.numericValue(state, segment, doc, try row.at(i));
                 continue;
             }
-            const present = segment.present(fid, doc);
+            const present = try segment.present(fid, doc);
             if (!present) state.missing += 1;
             if (state.request.kind == .stats) try state.metric.document(present);
             if (state.request.kind == .histogram) try state.chargeHistogram();
@@ -1902,10 +1946,12 @@ const Context = struct {
                 var blob_list: std.ArrayList(u8) = .empty;
                 try blob_list.ensureTotalCapacity(a, @min(kept_len *| 16, 1024 * 1024));
                 for (kept[0..kept_len], 0..) |e, idx| {
-                    const term = try col.term(e.ord);
-                    const next_end = std.math.add(usize, blob_list.items.len, term.len) catch return error.QueryTooComplex;
+                    const tlen = try col.termLen(e.ord);
+                    const next_end = std.math.add(usize, blob_list.items.len, tlen) catch return error.QueryTooComplex;
                     if (next_end > std.math.maxInt(u32)) return error.QueryTooComplex;
-                    try blob_list.appendSlice(a, term);
+                    const prev_len = blob_list.items.len;
+                    try blob_list.resize(a, next_end);
+                    _ = try col.readTermInto(e.ord, blob_list.items[prev_len..next_end]);
                     ends[idx] = @intCast(next_end);
                     docs[idx] = e.count;
                 }
@@ -1931,10 +1977,12 @@ const Context = struct {
         for (0..limit) |ord| {
             const c = state.ord_counts[ord];
             if (c == 0) continue;
-            const term = try col.term(@intCast(ord));
-            const next_end = std.math.add(usize, blob_list.items.len, term.len) catch return null;
+            const tlen = try col.termLen(@intCast(ord));
+            const next_end = std.math.add(usize, blob_list.items.len, tlen) catch return null;
             if (next_end > std.math.maxInt(u32)) return null;
-            try blob_list.appendSlice(a, term);
+            const prev_len = blob_list.items.len;
+            try blob_list.resize(a, next_end);
+            _ = try col.readTermInto(@intCast(ord), blob_list.items[prev_len..next_end]);
             ends[out_i] = @intCast(next_end);
             docs[out_i] = c;
             out_i += 1;

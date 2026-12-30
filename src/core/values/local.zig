@@ -114,7 +114,7 @@ pub const Bound = struct {
                 const native = if (self.type.kind == .string) try seg.stringRow(plan.field(), address.doc) else try seg.binaryRow(plan.field(), address.doc);
                 const values = try a.alloc(Scalar, native.len());
                 for (values, 0..) |*v, i| {
-                    const bytes = try native.at(i);
+                    const bytes = try native.at(a, i);
                     try budget.charge(1 + bytes.len);
                     v.* = .{ .bytes = bytes };
                 }

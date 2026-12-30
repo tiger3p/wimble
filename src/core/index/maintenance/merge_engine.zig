@@ -11,6 +11,7 @@ const term_dict_codec = @import("../../storage/terms.zig");
 const numeric_mod = @import("../../values/numeric.zig");
 const strings_mod = @import("../../values/strings.zig");
 const binary_mod = @import("../../values/binary.zig");
+const spatial_mod = @import("../../spatial/tree.zig");
 const formats = @import("../../storage/formats.zig");
 const posting_codec = @import("../../storage/postings.zig");
 const directory = @import("../catalog/directory.zig");
@@ -356,12 +357,12 @@ const MergeInput = struct {
     del: ?deletion_codec.DelBitmap,
     doc_map: []u32, // old doc → new doc (dead 마커 maxInt)
     all_documents_live: bool = true,
-    column_map: ?directory.MappedFile = null,
+    column_file: ?directory.BlockReader = null,
     column_reader: ?column_codec.ColumnReader = null,
-    binary_map: ?directory.MappedFile = null,
+    binary_file: ?directory.BlockReader = null,
     binary_reader: ?binary_mod.Reader = null,
-    strings_map: ?directory.MappedFile = null,
-    numeric_map: ?directory.MappedFile = null,
+    strings_file: ?directory.BlockReader = null,
+    numeric_file: ?directory.BlockReader = null,
     numeric_reader: ?numeric_mod.Reader = null,
     strings_reader: ?strings_mod.Reader = null,
     columns: view_mod.Set,
@@ -802,23 +803,21 @@ const MergeOutput = struct {
             var finished = false;
             errdefer if (!finished) fs.abort();
             var sw = strings_mod.Writer.init(fs.sink(), self.docs, self.schema.numStringValues()) catch |err| return fs.resolveError(err);
-            const values = try self.allocator.alloc([]const []const u8, self.docs);
-            var string_scratch = std.heap.ArenaAllocator.init(self.allocator);
-            defer string_scratch.deinit();
-            defer self.allocator.free(values);
             for (self.schema.fields.items, 0..) |def, fid| {
                 if (!def.fast or (def.type != .text and def.type != .string)) continue;
-                if (!string_scratch.reset(.retain_capacity)) return error.OutOfMemory;
-                @memset(values, &.{});
+                var builder = sw.beginField(self.allocator, @intCast(fid)) catch |err| return fs.resolveError(err);
+                defer builder.deinit();
+                var expected_doc: u32 = 0;
                 for (self.inputs) |in| {
                     for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
-                        const ords = try in.stringRow(@intCast(fid), @intCast(old));
-                        const row = try string_scratch.allocator().alloc([]const u8, ords.len());
-                        for (row, 0..) |*value, i| value.* = try ords.at(i);
-                        values[new] = row;
+                        if (new != expected_doc) return error.CorruptFile;
+                        expected_doc += 1;
+                        const row = try in.stringRow(@intCast(fid), @intCast(old));
+                        builder.addBytesRow(row) catch |err| return fs.resolveError(err);
                     };
                 }
-                sw.setField(self.allocator, @intCast(fid), values) catch |err| return fs.resolveError(err);
+                if (expected_doc != self.docs) return error.CorruptFile;
+                builder.finish() catch |err| return fs.resolveError(err);
             }
             sw.finish() catch |err| return fs.resolveError(err);
             try fs.finish();
@@ -834,19 +833,64 @@ const MergeOutput = struct {
             defer scratch.deinit();
             for (self.schema.fields.items, 0..) |def, binary_fid| {
                 if (!def.type.isBinaryColumn()) continue;
+                if ((def.type == .point or def.type == .i64_point or def.type == .u64_point) and (def.dimensions == 0 or def.dimensions > 16)) return error.InvalidPoint;
                 if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
                 const a = scratch.allocator();
-                const rows = try a.alloc([]const []const u8, self.docs);
-                @memset(rows, &.{});
+                const spec = binary_mod.spatialSpec(def);
+                var points: std.ArrayList(spatial_mod.Point) = .empty;
+                var count: u64 = 0;
+                var total: u64 = 0;
+                var expected_doc: u32 = 0;
+                var coord_buf: [128]u8 = undefined;
+                for (self.inputs) |in| {
+                    for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
+                        if (new != expected_doc) return error.CorruptFile;
+                        expected_doc += 1;
+                        const row = try in.binaryRow(@intCast(binary_fid), @intCast(old));
+                        count = std.math.add(u64, count, row.len()) catch return error.FieldTooLong;
+                        for (0..row.len()) |i| {
+                            const vlen = try row.byteLen(i);
+                            total = std.math.add(u64, total, vlen) catch return error.FieldTooLong;
+                            if (spec) |s| {
+                                const coord = try row.readSpatialCoordinatesChecked(i, def, s, &coord_buf);
+                                const owned_coord = try a.dupe(u8, coord);
+                                try points.append(a, .{ .doc = new, .value = owned_coord });
+                            }
+                        }
+                    };
+                }
+                if (expected_doc != self.docs) return error.CorruptFile;
+                const tree = if (spec) |s| try spatial_mod.buildPoints(self.allocator, s, self.docs, points.items, .{}) else &.{};
+                defer if (tree.len != 0) self.allocator.free(tree);
+                if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
+
+                var stream = bw.beginField(@intCast(binary_fid), count, total, tree.len) catch |err| return fs.resolveError(err);
                 for (self.inputs) |in| {
                     for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
                         const row = try in.binaryRow(@intCast(binary_fid), @intCast(old));
-                        const values = try a.alloc([]const u8, row.len());
-                        for (values, 0..) |*value, i| value.* = try row.at(i);
-                        rows[new] = values;
+                        stream.writeDocLen(row.len()) catch |err| return fs.resolveError(err);
                     };
                 }
-                bw.fieldIndexed(a, @intCast(binary_fid), rows, def) catch |err| return fs.resolveError(err);
+                stream.finishDocAddresses() catch |err| return fs.resolveError(err);
+                for (self.inputs) |in| {
+                    for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
+                        const row = try in.binaryRow(@intCast(binary_fid), @intCast(old));
+                        for (0..row.len()) |i| {
+                            const vlen = try row.byteLen(i);
+                            stream.writeValueLen(vlen) catch |err| return fs.resolveError(err);
+                        }
+                    };
+                }
+                stream.finishValueAddresses() catch |err| return fs.resolveError(err);
+                for (self.inputs) |in| {
+                    for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
+                        const row = try in.binaryRow(@intCast(binary_fid), @intCast(old));
+                        for (0..row.len()) |i| {
+                            row.emitTo(i, &stream) catch |err| return fs.resolveError(err);
+                        }
+                    };
+                }
+                stream.finish(tree) catch |err| return fs.resolveError(err);
             }
             bw.finish() catch |err| return fs.resolveError(err);
             try fs.finish();
@@ -894,23 +938,38 @@ const MergeOutput = struct {
             var finished = false;
             errdefer if (!finished) fs.abort();
             var nw = numeric_mod.Writer.init(fs.sink(), self.docs, self.schema.numNumericLists()) catch |err| return fs.resolveError(err);
-            var scratch_lists = std.heap.ArenaAllocator.init(self.allocator);
-            defer scratch_lists.deinit();
             for (self.schema.fields.items, 0..) |def, fid| {
                 if (!def.multi_valued or !def.type.isNumeric()) continue;
-                if (!scratch_lists.reset(.retain_capacity)) return error.OutOfMemory;
-                const a = scratch_lists.allocator();
-                const rows = try a.alloc([]const u64, self.docs);
-                @memset(rows, &.{});
+                var count: u64 = 0;
+                var expected_doc: u32 = 0;
+                for (self.inputs) |in| {
+                    for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
+                        if (new != expected_doc) return error.CorruptFile;
+                        expected_doc += 1;
+                        const values = try in.numericRow(@intCast(fid), @intCast(old));
+                        count = std.math.add(u64, count, values.len()) catch return error.CorruptFile;
+                    };
+                }
+                if (expected_doc != self.docs) return error.CorruptFile;
+                var stream = nw.beginField(@intCast(fid), count) catch |err| return fs.resolveError(err);
                 for (self.inputs) |in| {
                     for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
                         const values = try in.numericRow(@intCast(fid), @intCast(old));
-                        const row = try a.alloc(u64, values.len());
-                        for (row, 0..) |*v, i| v.* = try values.at(i);
-                        rows[new] = row;
+                        stream.writeDocLen(values.len()) catch |err| return fs.resolveError(err);
                     };
                 }
-                nw.field(self.allocator, @intCast(fid), rows) catch |err| return fs.resolveError(err);
+                stream.finishAddresses() catch |err| return fs.resolveError(err);
+                for (self.inputs) |in| {
+                    for (in.doc_map, 0..) |new, old| if (new != std.math.maxInt(u32)) {
+                        const values = try in.numericRow(@intCast(fid), @intCast(old));
+                        var prev: ?u64 = null;
+                        for (0..values.len()) |i| {
+                            const v = try values.at(i);
+                            stream.writeSortedValue(v, &prev) catch |err| return fs.resolveError(err);
+                        }
+                    };
+                }
+                stream.finish() catch |err| return fs.resolveError(err);
             }
             nw.finish() catch |err| return fs.resolveError(err);
             try fs.finish();
@@ -962,7 +1021,7 @@ const MergeOutput = struct {
             for (self.inputs) |in| {
                 for (0..nf) |fid_p| for (in.doc_map, 0..) |new, old| {
                     if (new == std.math.maxInt(u32)) continue;
-                    if (in.present(@intCast(fid_p), @intCast(old))) presence_mod.set(presence_cols[fid_p].items, new);
+                    if (try in.present(@intCast(fid_p), @intCast(old))) presence_mod.set(presence_cols[fid_p].items, new);
                 };
             }
             var presence_out: std.ArrayList(u8) = .empty;
@@ -1086,36 +1145,36 @@ fn openInput(gpa: Allocator, dir: *directory.Directory, meta: *const segment_mod
         norm_file = try dir.readSegmentFileAllocExact(gpa, id, directory.ext_fieldnorm, try norm_codec.imageBytes(schema.numNormFields(), meta.num_docs));
         try norm_codec.parseFieldNorms(gpa, norm_file.?, &norm_columns);
     }
-    var column_map: ?directory.MappedFile = null;
-    errdefer if (column_map) |*cm| cm.destroy();
+    var column_file: ?directory.BlockReader = null;
+    errdefer if (column_file) |*cf| cf.close();
     var column_reader: ?column_codec.ColumnReader = null;
     if (try dir.segmentFileExists(id, directory.ext_column)) {
-        column_map = try dir.mapSegmentFile(id, directory.ext_column);
-        column_reader = try column_codec.ColumnReader.init(column_map.?.bytes());
+        column_file = try dir.openBlockReader(id, directory.ext_column);
+        column_reader = try column_codec.ColumnReader.initSource(column_file.?.byteSource());
     }
 
-    var numeric_map: ?directory.MappedFile = null;
-    errdefer if (numeric_map) |*map| map.destroy();
+    var numeric_file: ?directory.BlockReader = null;
+    errdefer if (numeric_file) |*nf| nf.close();
     var numeric_reader: ?numeric_mod.Reader = null;
     if (meta.has_numeric_lists) {
-        numeric_map = try dir.mapSegmentFile(id, directory.ext_numeric_lists);
-        numeric_reader = try numeric_mod.Reader.init(numeric_map.?.bytes());
+        numeric_file = try dir.openBlockReader(id, directory.ext_numeric_lists);
+        numeric_reader = try numeric_mod.Reader.initSource(numeric_file.?.byteSource());
         if (numeric_reader.?.docs != meta.num_docs) return error.CorruptFile;
     }
-    var binary_map: ?directory.MappedFile = null;
-    errdefer if (binary_map) |*map| map.destroy();
+    var binary_file: ?directory.BlockReader = null;
+    errdefer if (binary_file) |*bf| bf.close();
     var binary_reader: ?binary_mod.Reader = null;
     if (schema.numBinaryValues() > 0) {
-        binary_map = try dir.mapSegmentFile(id, directory.ext_binary);
-        binary_reader = try binary_mod.Reader.init(binary_map.?.bytes());
+        binary_file = try dir.openBlockReader(id, directory.ext_binary);
+        binary_reader = try binary_mod.Reader.initSource(binary_file.?.byteSource());
         if (binary_reader.?.docs != meta.num_docs or binary_reader.?.fields != schema.numBinaryValues()) return error.CorruptFile;
     }
-    var strings_map: ?directory.MappedFile = null;
-    errdefer if (strings_map) |*map| map.destroy();
+    var strings_file: ?directory.BlockReader = null;
+    errdefer if (strings_file) |*sf| sf.close();
     var strings_reader: ?strings_mod.Reader = null;
     if (meta.has_string_values) {
-        strings_map = try dir.mapSegmentFile(id, directory.ext_strings);
-        strings_reader = try strings_mod.Reader.init(strings_map.?.bytes());
+        strings_file = try dir.openBlockReader(id, directory.ext_strings);
+        strings_reader = try strings_mod.Reader.initSource(strings_file.?.byteSource());
         if (strings_reader.?.docs != meta.num_docs) return error.CorruptFile;
     }
     var columns = try view_mod.Set.open(gpa, dir, id, meta.num_docs, meta.column_views, schema);
@@ -1158,12 +1217,12 @@ fn openInput(gpa: Allocator, dir: *directory.Directory, meta: *const segment_mod
         .norm_file = norm_file,
         .del = del,
         .doc_map = &.{},
-        .column_map = column_map,
+        .column_file = column_file,
         .column_reader = column_reader,
-        .binary_map = binary_map,
+        .binary_file = binary_file,
         .binary_reader = binary_reader,
-        .strings_map = strings_map,
-        .numeric_map = numeric_map,
+        .strings_file = strings_file,
+        .numeric_file = numeric_file,
         .numeric_reader = numeric_reader,
         .strings_reader = strings_reader,
     };
@@ -1174,13 +1233,13 @@ fn deinitInput(gpa: Allocator, in: *MergeInput) void {
     if (in.presence_file) |f| gpa.free(f);
     in.presence_map.destroy();
     in.term_dict.deinit();
-    if (in.numeric_map) |*map| map.destroy();
-    if (in.binary_map) |*map| map.destroy();
-    if (in.strings_map) |*map| map.destroy();
+    if (in.numeric_file) |*nf| nf.close();
+    if (in.binary_file) |*bf| bf.close();
+    if (in.strings_file) |*sf| sf.close();
     if (in.del) |*d| d.deinit(gpa);
     if (in.norm_file) |f| gpa.free(f);
     gpa.free(in.norm_columns);
-    if (in.column_map) |*cm| cm.destroy();
+    if (in.column_file) |*cf| cf.close();
     in.pos_reader.close();
     in.idx_reader.close();
     in.term_reader.close();

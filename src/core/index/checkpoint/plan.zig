@@ -166,7 +166,7 @@ pub const ExportPlan = opaque {
                 }
             }
             if (next_field != 0 and d.fields[next_field - 1].segment == ordinal) prepared.column_view_stamp = try std.math.add(u64, prepared.column_view_stamp, 1);
-            open_counts[ordinal] = .{ .docs = segment.meta.num_docs, .term_sections = segment.term_dict.sections.len, .column_refs = refs, .json_refs = json_refs, .deletion = segment.meta.del_gen != 0 or segment.del != null };
+            open_counts[ordinal] = .{ .docs = segment.meta.num_docs, .term_sections = segment.term_dict.sections.len, .column_refs = refs, .json_refs = json_refs, .deletion = segment.meta.del_gen != 0 or segment.del != null, .paged_blocks = reader.dir.paged_blocks or segment.sourceDirectory().paged_blocks };
             const deleted = if (segment.del) |mask| mask.deleted_count else 0;
             if (deleted != segment.meta.deleted) {
                 additions = try std.math.add(u64, additions, deletion.imageBytes(segment.meta.num_docs));

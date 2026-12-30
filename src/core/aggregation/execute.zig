@@ -90,18 +90,19 @@ fn aggregateTermsCollect(context: Context, collector: *aggregation.Collector, tr
                 if (owned.root == .match_all) {
                     const scoped = collector.hasExecutionScope();
                     const deleted = seg.hasDeletions();
-                    if (scoped and deleted) try collectAllTerms(true, true, counts, collector, column, seg) else if (scoped) try collectAllTerms(true, false, counts, collector, column, seg) else if (deleted) try collectAllTerms(false, true, counts, collector, column, seg) else try collectAllTerms(false, false, counts, collector, column, seg);
-                    try counts.flush(collector, column);
+                    const sa = scratch.allocator();
+                    if (scoped and deleted) try collectAllTerms(true, true, sa, counts, collector, column, seg) else if (scoped) try collectAllTerms(true, false, sa, counts, collector, column, seg) else if (deleted) try collectAllTerms(false, true, sa, counts, collector, column, seg) else try collectAllTerms(false, false, sa, counts, collector, column, seg);
+                    try counts.flush(sa, collector, column);
                     continue;
                 }
                 var scorer = (try context.lowering().compileNodeMode(scratch.allocator(), seg, owned.root, owned.statistics, .membership)) orelse continue;
-                while (try scorer.next()) try counts.collect(collector, column, scorer.doc());
-                try counts.flush(collector, column);
+                while (try scorer.next()) try counts.collect(scratch.allocator(), collector, column, scorer.doc());
+                try counts.flush(scratch.allocator(), collector, column);
                 continue;
             }
         }
         var scorer = (try context.lowering().compileNodeMode(scratch.allocator(), seg, owned.root, owned.statistics, .membership)) orelse continue;
-        while (try scorer.next()) try collector.collectRow(try seg.stringRow(field, scorer.doc()));
+        while (try scorer.next()) try collector.collectRow(scratch.allocator(), try seg.stringRow(field, scorer.doc()));
     }
     const result = try collector.finish();
     return .{ .buckets = result.buckets, .other_docs = result.other_docs };
@@ -110,6 +111,7 @@ fn aggregateTermsCollect(context: Context, collector: *aggregation.Collector, tr
 fn collectAllTerms(
     comptime scoped: bool,
     comptime check_deleted: bool,
+    scratch: Allocator,
     counts: *aggregation.OrdinalAccumulator,
     collector: *aggregation.Collector,
     column: strings_mod.Field,
@@ -120,12 +122,12 @@ fn collectAllTerms(
         defer if (work) |*borrowed| borrowed.finish();
         for (0..seg.meta.num_docs) |doc| {
             const doc_id: u32 = @intCast(doc);
-            try counts.collectMatchAll(true, check_deleted, collector, column, doc_id, if (check_deleted) seg.isDeleted(doc_id) else {}, &work);
+            try counts.collectMatchAll(true, check_deleted, scratch, collector, column, doc_id, if (check_deleted) seg.isDeleted(doc_id) else {}, &work);
         }
     } else {
         for (0..seg.meta.num_docs) |doc| {
             const doc_id: u32 = @intCast(doc);
-            try counts.collectMatchAll(false, check_deleted, collector, column, doc_id, if (check_deleted) seg.isDeleted(doc_id) else {}, {});
+            try counts.collectMatchAll(false, check_deleted, scratch, collector, column, doc_id, if (check_deleted) seg.isDeleted(doc_id) else {}, {});
         }
     }
 }
@@ -168,7 +170,7 @@ fn collectTermsStats(context: Context, collector: *term_buckets_mod.Collector, i
                 continue;
             }
             var contribution = aggregation_numeric_mod.Collector{ .kind = kind, .extended = collector.options.extended, .max_work = collector.options.max_work };
-            const present = seg.present(metric_field, doc);
+            const present = try seg.present(metric_field, doc);
             try contribution.document(present);
             if (present) {
                 const row = try cursor.row(doc);
@@ -178,7 +180,24 @@ fn collectTermsStats(context: Context, collector: *term_buckets_mod.Collector, i
                     try contribution.value(try row.at(i));
                 }
             }
-            for (0..ords.len()) |i| try collector.collect(try ords.at(i), &contribution);
+            var stack_buf: [512]u8 = undefined;
+            var large_buf: std.ArrayList(u8) = .empty;
+            defer large_buf.deinit(collector.allocator);
+            const is_paged = switch (ords) {
+                .strings => |v| v.field.paged != null,
+                .overlay => |v| v.paged != null,
+                else => false,
+            };
+            for (0..ords.len()) |i| {
+                const term_text: []const u8 = if (is_paged) blk_ts: {
+                    const tlen = try ords.byteLen(i);
+                    if (tlen <= stack_buf.len) break :blk_ts try ords.readInto(i, &stack_buf);
+                    large_buf.clearRetainingCapacity();
+                    try large_buf.resize(collector.allocator, tlen);
+                    break :blk_ts try ords.readInto(i, large_buf.items);
+                } else try ords.at(collector.allocator, i);
+                try collector.collect(term_text, &contribution);
+            }
         }
     }
     const result = try collector.finish();

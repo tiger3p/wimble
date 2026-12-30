@@ -194,10 +194,11 @@ pub const Context = struct {
                 const doc = candidates.cur;
                 const row = seg.binaryRow(field, doc) catch return error.CorruptFile;
                 var matched = false;
+                var geo_buf: [8]u8 = undefined;
                 for (0..row.len()) |i| {
                     try execution_mod.charge(1);
-                    const value = row.at(i) catch return error.CorruptFile;
-                    if (value.len != 8) return error.CorruptFile;
+                    if ((row.byteLen(i) catch return error.CorruptFile) != 8) return error.CorruptFile;
+                    const value = row.readInto(i, &geo_buf) catch return error.CorruptFile;
                     if (node == .geo_box) {
                         for (0..boxes.len) |b| {
                             matched = std.mem.order(u8, value[0..4], boxes.low[b][0..4]) != .lt and std.mem.order(u8, value[0..4], boxes.high[b][0..4]) != .gt and std.mem.order(u8, value[4..8], boxes.low[b][4..8]) != .lt and std.mem.order(u8, value[4..8], boxes.high[b][4..8]) != .gt;
@@ -405,12 +406,24 @@ pub const Context = struct {
         var candidates = BitmapScorer{ .bits = bits, .docs = column.docs, .del = if (seg.del) |*del| del else null };
         var scratch = shape_mod.Scratch{ .allocator = arena };
         defer scratch.deinit();
+        var shape_buf: std.ArrayList(u8) = .empty;
+        defer shape_buf.deinit(arena);
         while (try BitmapScorer.next(&candidates)) {
             const doc_id = candidates.cur;
             const row = seg.binaryRow(q.field, doc_id) catch return error.CorruptFile;
             var any_match = false;
             for (0..row.len()) |i| {
-                const encoded = row.at(i) catch return error.CorruptFile;
+                const is_paged = switch (row) {
+                    .stored => |v| v.paged != null,
+                    .overlay => |v| v.paged != null,
+                    else => false,
+                };
+                const encoded: []const u8 = if (is_paged) blk_sh: {
+                    const vlen = row.byteLen(i) catch return error.CorruptFile;
+                    shape_buf.clearRetainingCapacity();
+                    try shape_buf.resize(arena, vlen);
+                    break :blk_sh row.readInto(i, shape_buf.items) catch return error.CorruptFile;
+                } else try row.at(arena, i);
                 const value = shape_mod.View.read(encoded) catch return error.CorruptFile;
                 const accepted = switch (q.relation) {
                     .intersects, .disjoint => try value.intersects(query, q.limits),
@@ -501,7 +514,7 @@ pub const Context = struct {
         const indexed = if (node == .json_path) try seg.payload.json(arena, node.json_path) else null;
         if (indexed) |ids| if (ids.len == 0) return null;
         const rs = try arena.create(TypedRangeScorer);
-        rs.* = .{ .seg = seg, .field = fid, .def = self.schema.field(fid), .node = node };
+        rs.* = .{ .seg = seg, .field = fid, .def = self.schema.field(fid), .node = node, .arena = arena };
         if (node == .json_nested) rs.traversal = .{ .nested = nested_mod.Evaluator.init(arena, node.json_nested.prepared orelse return error.InvalidQuery, .{ .schema = self.schema, .id = fid }) catch |err| return switch (err) {
             error.OutOfMemory, error.InvalidQuery => |known| known,
             else => error.InvalidQuery,
@@ -1169,7 +1182,7 @@ pub const RangeScorer = struct {
             // A proven original scalar range already resolved its owner.
             // Ordinary EXISTS has no cursor and retains full overlay lookup.
             if (self.numeric) |*numeric| return presence.contains(numeric.presence, d);
-            return self.seg.present(field, d);
+            return try self.seg.present(field, d);
         }
         // NumericCursor already applies replacement/delta precedence and base
         // presence. Its empty row cannot match, so do not resolve them twice.
@@ -1631,25 +1644,44 @@ const TypedRangeScorer = struct {
     traversal: union(enum) { scan, candidates: PayloadCandidates, nested: nested_mod.Evaluator } = .scan,
     def: schema_mod.FieldDef,
     node: search_mod.Node,
+    arena: Allocator = undefined,
+    doc_scratch: ?std.heap.ArenaAllocator = null,
     cur: u32 = std.math.maxInt(u32),
     exhausted: bool = false,
+    fn scratchAlloc(self: *@This()) !Allocator {
+        if (self.doc_scratch == null) {
+            self.doc_scratch = std.heap.ArenaAllocator.init(self.arena);
+        } else if (!self.doc_scratch.?.reset(.retain_capacity)) {
+            return error.OutOfMemory;
+        }
+        return self.doc_scratch.?.allocator();
+    }
     fn matches(self: *@This(), d: u32) !bool {
         try execution_mod.charge(1);
         if (self.seg.isDeleted(d)) return false;
         if (self.node == .json_path or self.node == .json_nested) {
             const row = try self.seg.jsonRow(self.field, d, self.def.json_options);
-            if (self.node == .json_path) return fields_mod.matchesRow(row, self.node.json_path);
+            const is_paged = switch (row) {
+                .base => |b| b.values.paged != null,
+                .overlay => self.seg.sourceDirectory().paged_blocks and !self.seg.sourceDirectory().isRam(),
+                else => false,
+            };
+            const row_alloc = if (is_paged) try self.scratchAlloc() else self.arena;
+            if (self.node == .json_path) return fields_mod.matchesRow(row_alloc, row, self.node.json_path);
             for (0..row.len()) |i| {
                 if (self.traversal == .nested) {
-                    if (try self.traversal.nested.matches(try row.events(i))) return true;
+                    if (try self.traversal.nested.matches(try row.events(row_alloc, i))) return true;
                 }
             }
             return false;
         }
         const row = try self.seg.binaryRow(self.field, d);
+        var tuple_buf: [128]u8 = undefined;
         for (0..row.len()) |i| {
             try execution_mod.charge(1);
-            const bytes = try row.at(i);
+            const vlen = try row.byteLen(i);
+            if (vlen > tuple_buf.len) return error.CorruptFile;
+            const bytes = try row.readInto(i, tuple_buf[0..vlen]);
             try typed_mod.validate(self.def, bytes);
             if (self.node == .ip_range) {
                 const r = self.node.ip_range;
