@@ -604,9 +604,13 @@ pub const Options = struct {
     cancelled: ?*const std.atomic.Value(bool) = null,
     /// Optional minimum vector similarity threshold (rejects hits with `score < min_score`).
     min_score: ?f32 = null,
+    /// Optional per-query override for MUVERA multi-vector candidate rescore multiplier
+    /// (`null` uses the field schema's `vector_index.muvera.rescore_multiplier`).
+    rescore_multiplier: ?u16 = null,
     pub fn validate(self: Options) !void {
         if (self.ef_search == 0 or self.ef_search > 1_000_000 or self.visit_limit == 0 or self.max_workspace_bytes == 0) return error.InvalidQuery;
         if (self.min_score) |ms| if (!std.math.isFinite(ms)) return error.InvalidQuery;
+        if (self.rescore_multiplier) |rm| if (rm == 0 or rm > 1000) return error.InvalidQuery;
     }
 };
 pub const Execution = struct {

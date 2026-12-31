@@ -2061,25 +2061,36 @@ static PyObject *NativeReader_count_prepared(NativeReaderObject *self, PyObject 
 }
 
 static PyObject *NativeReader_knn(NativeReaderObject *self, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"field", "vector", "filter", "limit", "mode", "fetch_docs", NULL};
+    static char *kwlist[] = {"field", "vector", "filter", "limit", "mode", "fetch_docs", "ef_search", "rescore_multiplier", NULL};
     PyObject *field_arg = NULL, *vec_arg = NULL;
     const char *f = "";
     Py_ssize_t f_len = 0;
     unsigned int limit = 10;
     unsigned int mode = 0;
     int fetch_docs = 1;
+    unsigned int ef_search = 0;
+    unsigned int rescore_multiplier = 0;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "OO|s#IIp", kwlist,
-            &field_arg, &vec_arg, &f, &f_len, &limit, &mode, &fetch_docs)) return NULL;
+            args, kwds, "OO|s#IIpII", kwlist,
+            &field_arg, &vec_arg, &f, &f_len, &limit, &mode, &fetch_docs,
+            &ef_search, &rescore_multiplier)) return NULL;
     if (reader_require_open(self) < 0) return NULL;
     if (mode > WIMBLE_VEC_MODE_ANN) {
         PyErr_SetString(PyExc_ValueError, "invalid vector search mode");
+        return NULL;
+    }
+    if (rescore_multiplier > 1000) {
+        PyErr_SetString(PyExc_ValueError, "rescore_multiplier must be in 0..1000");
         return NULL;
     }
 
     uint16_t fid = 0;
     if (reader_resolve_field(self, field_arg, &fid) < 0) return NULL;
     const CachedField *cf = &self->cache.fields[fid];
+    if (cf->vector_kind != WIMBLE_VEC_MULTI_DENSE && (ef_search != 0 || rescore_multiplier != 0)) {
+        PyErr_SetString(PyExc_ValueError, "ef_search and rescore_multiplier overrides are only supported on multi_dense fields");
+        return NULL;
+    }
 
     PyBufList bufs = {0};
     U32Buf ubuf = {0};
@@ -2113,10 +2124,10 @@ static PyObject *NativeReader_knn(NativeReaderObject *self, PyObject *args, PyOb
         const uint32_t *u_direct = NULL;
         size_t u_off = SIZE_MAX, u_len = 0;
         const float *f_direct = NULL;
-        size_t f_off = SIZE_MAX, f_len = 0;
+        size_t f_off = SIZE_MAX, f_len_v = 0;
         if (extract_u32_vector(idx_obj, &bufs, &ubuf, &u_direct, &u_off, &u_len) < 0 ||
-            extract_f32_vector(val_obj, &bufs, &fbuf, &f_direct, &f_off, &f_len) < 0 ||
-            u_len != f_len) {
+            extract_f32_vector(val_obj, &bufs, &fbuf, &f_direct, &f_off, &f_len_v) < 0 ||
+            u_len != f_len_v) {
             if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "sparse indices and values length mismatch");
             pybuflist_release_all(&bufs);
             free(ubuf.items);
@@ -2151,7 +2162,7 @@ static PyObject *NativeReader_knn(NativeReaderObject *self, PyObject *args, PyOb
     self->in_flight++;
     Py_BEGIN_ALLOW_THREADS
     if (cf->vector_kind == WIMBLE_VEC_MULTI_DENSE) {
-        st = wimble_multi_vector_search(self->reader, ws, fid, vec_ptr, rows, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, &hits, &count);
+        st = wimble_multi_vector_search_ex(self->reader, ws, fid, vec_ptr, rows, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, (uint32_t)ef_search, (uint16_t)rescore_multiplier, &hits, &count);
     } else if (cf->vector_kind == WIMBLE_VEC_SPARSE) {
         st = wimble_sparse_search(self->reader, ws, fid, idx_ptr, vec_ptr, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, &hits, &count);
     } else {

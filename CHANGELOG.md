@@ -2,6 +2,12 @@
 
 All notable changes to Wimble are documented in this file.
 
+## [0.3.1] - 2026-12-31
+
+### Added
+- **Pure-Zig 4×4 register-tiled SIMD MaxSim micro-kernel (`kernel.dotTileFloat`, `PreparedRows.sumMaxRangeWide`, `ZS-509`)**: Unifies `.slice` (`mmap`) and `.file` (`on_disk` / encrypted `paged_blocks`) multi-vector rescoring onto one single-pass tiled SIMD path (`4×4` on `aarch64`, `4×2` on `x86_64`) with precomputed per-row inverse cosine norms, canonical `f64` fallback on extreme overflow/underflow or corrupt `NaN`/`±Inf`, and atomic per-document work-budget charging (falling back to exact per-pair guarding whenever budgets are tight or a parent scope is present). Reduces ColBERT 64×128d MaxSim rescoring cost by ~4.7× (`21 µs → 4.5 µs/doc` on Apple M1), cutting 5,000-doc `R@10 = 0.94–0.98` MUVERA queries to `2.7–4.4 ms`.
+- **Per-query `rescore_multiplier` & `ef_search` controls**: Added optional `Options.rescore_multiplier` (`1..1000`, honored by both `chooseMultiDenseSearch` and `collectMultiAnnMuvera`), `wimble_multi_vector_search_ex` in C ABI v1 (preserving `wimble_multi_vector_search` ABI compatibility), `ef_search`/`rescore_multiplier` keyword arguments in Python `Reader`/`Index` `multi_knn` & `knn`, and JSON `vector.ef_search`/`vector.rescore_multiplier` support in `src/embedded/root.zig`.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

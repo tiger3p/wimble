@@ -87,14 +87,14 @@ Python, CLI, MCP, C, Zig 어디서든 바로 설치해 쓸 수 있습니다.
   ```
 - **Zig 패키지 (Zig `0.17.1`, 순수 Zig · C 의존성 0)**:
   ```sh
-  zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
+  zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.1
   ```
 
 ---
 
-## 현재 범위와 한계 (`v0.3.0`)
+## 현재 범위와 한계 (`v0.3.1`)
 
-아직 `0.3.0` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
+아직 `0.3.1` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
 
 - **포맷과 API 변경 가능성**: `v1.0.0` 전까지는 온디스크 세그먼트 포맷과 공개 Zig API가 바뀔 수 있습니다.
 - **단일 샤드 전용**: 복제, 합의, 라우팅, 네트워크 서버 기능은 상위 계층에 맡깁니다.
@@ -113,7 +113,7 @@ Python, CLI, MCP, C, Zig 어디서든 바로 설치해 쓸 수 있습니다.
 **Zig `0.17.1`**이 필요합니다.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.1
 ```
 
 `build.zig`에 모듈을 연결합니다:

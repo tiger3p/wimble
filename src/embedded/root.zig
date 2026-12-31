@@ -8,7 +8,7 @@ const wimble = @import("wimble");
 
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.3.0";
+pub const version = "0.3.1";
 
 pub const EmbeddedError = error{
     InvalidSchema,
@@ -233,7 +233,15 @@ pub const Index = struct {
             if (fdef.type != .vector) return error.FieldTypeMismatch;
 
             const vec_mode = try parseVectorSearchMode(try optString(vobj, "mode"));
-            const vec_opts: wimble.vector.SearchOptions = .{ .mode = vec_mode };
+            var vec_opts: wimble.vector.SearchOptions = .{ .mode = vec_mode };
+            if (vobj.get("ef_search")) |ev| {
+                if (ev != .integer or ev.integer <= 0 or ev.integer > 1_000_000) return error.InvalidQuery;
+                vec_opts.ef_search = @intCast(ev.integer);
+            }
+            if (vobj.get("rescore_multiplier")) |rmv| {
+                if (rmv != .integer or rmv.integer <= 0 or rmv.integer > 1000) return error.InvalidQuery;
+                vec_opts.rescore_multiplier = @intCast(rmv.integer);
+            }
 
             const vec_input: @FieldType(wimble.Value, "vector") = switch (fdef.vector_kind) {
                 .sparse => .{ .sparse = try parseSparseVector(arena, vobj) },

@@ -87,12 +87,12 @@ Use Wimble directly from Python, CLI, MCP, C, or Zig:
   ```
 - **Zig package (Zig `0.17.1`, pure Zig, zero C deps)**:
   ```sh
-  zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
+  zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.1
   ```
 
 ---
 
-## Current boundaries (`v0.3.0`)
+## Current boundaries (`v0.3.1`)
 
 Wimble is still early. Please keep these boundaries in mind before adopting it:
 
@@ -113,7 +113,7 @@ Wimble is still early. Please keep these boundaries in mind before adopting it:
 Requires **Zig `0.17.1`**.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.1
 ```
 
 Wire the module in `build.zig`:

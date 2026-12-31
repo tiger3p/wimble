@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wimble"
-version = "0.3.0"
+version = "0.3.1"
 description = "In-process embedded full-text, vector (HNSW/sparse/MUVERA multi-vector), and aggregation search engine powered by Wimble (Zig)"
 readme = "README.md"
 requires-python = ">=3.11"

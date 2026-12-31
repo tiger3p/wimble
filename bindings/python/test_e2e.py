@@ -13,7 +13,7 @@ import wimble
 
 def main() -> None:
     assert wimble.abi_version() == 1, wimble.abi_version()
-    assert wimble.version() == "0.3.0", wimble.version()
+    assert wimble.version() == "0.3.1", wimble.version()
 
     with tempfile.TemporaryDirectory(prefix="wimble-py-e2e-") as tmp:
         idx_dir = Path(tmp) / "idx"
@@ -138,6 +138,9 @@ def main() -> None:
             mv_hits = idx.multi_knn("colbert", q_mv_2d, limit=2, mode="ann")
             assert len(mv_hits) == 2 and mv_hits[0][3]["id"] == "2", mv_hits
             assert len(mv_hits[0][3]["colbert"]) == 2 and len(mv_hits[0][3]["colbert"][0]) == 4, mv_hits[0][3]["colbert"]
+
+            mv_hits_ex = idx.multi_knn("colbert", mv1_2d, limit=2, mode="ann", ef_search=64, rescore_multiplier=16)
+            assert len(mv_hits_ex) == 2 and mv_hits_ex[0][3]["id"] == "1", mv_hits_ex
 
             mv_hyb = idx.hybrid("zig", "colbert", mv1_2d, limit=2, mode="ann")
             assert len(mv_hyb) == 2 and mv_hyb[0][3]["id"] == "1", mv_hyb

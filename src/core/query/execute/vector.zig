@@ -618,6 +618,25 @@ fn MultiScorer(comptime RowScorer: type) type {
                 try self.execution.evaluate();
                 try execution_mod.charge(self.dimensions);
             }
+            pub inline fn tryChargeBatch(self: *const @This(), pairs: usize) bool {
+                const scope = execution_mod.borrowCurrent();
+                if (scope) |s| {
+                    // `chargeScope` mutates `s.work` before checking `s.parent`; fall back
+                    // to per-pair guarding whenever a parent scope exists to avoid phantom
+                    // partial charges on parent failure.
+                    if (s.parent != null) return false;
+                    if (s.cancelled) |c| if (c.load(.acquire)) return false;
+                }
+                if (self.execution.options.cancelled) |c| if (c.load(.acquire)) return false;
+                const work_units = std.math.mul(usize, pairs, self.dimensions + 1) catch return false;
+                if (pairs > self.execution.options.max_distance_evaluations -| self.execution.evaluations) return false;
+                if (scope) |s| {
+                    if (work_units > s.max_work -| s.work.load(.monotonic)) return false;
+                    execution_mod.chargeScope(s, work_units) catch return false;
+                }
+                self.execution.evaluations += pairs;
+                return true;
+            }
         };
         const LocalPairGuard = struct {
             execution: *vector_contract.Execution,
@@ -627,6 +646,16 @@ fn MultiScorer(comptime RowScorer: type) type {
                 try self.execution.evaluateLocalWork(self.work);
                 try self.work.charge(self.dimensions);
             }
+            pub inline fn tryChargeBatch(self: *const @This(), pairs: usize) bool {
+                if (self.work.cancelled) |c| if (c.load(.acquire)) return false;
+                if (self.execution.options.cancelled) |c| if (c.load(.acquire)) return false;
+                const work_units = std.math.mul(usize, pairs, self.dimensions + 1) catch return false;
+                if (pairs > self.execution.options.max_distance_evaluations -| self.execution.evaluations) return false;
+                if (work_units > self.work.limit -| self.work.used) return false;
+                self.work.used += work_units;
+                self.execution.evaluations += pairs;
+                return true;
+            }
         };
         const UncancelledLocalPairGuard = struct {
             execution: *vector_contract.Execution,
@@ -634,6 +663,14 @@ fn MultiScorer(comptime RowScorer: type) type {
             dimensions: usize,
             pub inline fn beforeScore(self: *const @This()) !void {
                 try self.execution.evaluateAndChargeUncancelledLocalWork(self.work, self.dimensions);
+            }
+            pub inline fn tryChargeBatch(self: *const @This(), pairs: usize) bool {
+                const work_units = std.math.mul(usize, pairs, self.dimensions + 1) catch return false;
+                if (pairs > self.execution.options.max_distance_evaluations -| self.execution.evaluations) return false;
+                if (work_units > self.work.limit -| self.work.used) return false;
+                self.work.used += work_units;
+                self.execution.evaluations += pairs;
+                return true;
             }
         };
         field: *const extra_mod.Reader.Field,
@@ -1078,8 +1115,9 @@ pub const Context = struct {
             };
             // Multi-row policy deliberately differs from Dense: no ef_search
             // threshold or Dense estimated-visit test is introduced here.
+            const muvera_mult: usize = if (options.rescore_multiplier) |rm| rm else config.muvera.rescore_multiplier;
             const min_ann_docs: usize = if (config.algorithm == .muvera)
-                @max(options.exact_threshold, @max(local_k *| @as(usize, config.muvera.rescore_multiplier), 32))
+                @max(options.exact_threshold, @max(local_k *| muvera_mult, 32))
             else
                 @max(options.exact_threshold, local_k);
             if (options.mode == .automatic and base_count <= min_ann_docs) {
@@ -1197,7 +1235,8 @@ pub const Context = struct {
                 fde_vf.quantized = qf.navigationStorage() orelse return error.CorruptFile;
             }
             const graph_field = graph.field(self.field) orelse return error.CorruptFile;
-            const fde_k: usize = @min(@as(usize, base.count), @max(local_k *| @as(usize, def.vector_index.muvera.rescore_multiplier), 32));
+            const rescore_mult: usize = if (self.execution.options.rescore_multiplier) |rm| rm else def.vector_index.muvera.rescore_multiplier;
+            const fde_k: usize = @min(@as(usize, base.count), @max(local_k *| rescore_mult, 32));
 
             var bounded_options = self.execution.options;
             const used_before = budget.requested +| (if (budget.external) |ext| ext.* else 0);
@@ -3040,5 +3079,183 @@ test "ZS-505 MUVERA multi-vector indexing, quantizations, compound scoring, hybr
         const crc_off = image.items.len - 4;
         std.mem.writeInt(u32, image.items[crc_off..][0..4], std.hash.crc.@"CRC-32/ISO-HDLC".hash(image.items[0..crc_off]), .little);
         try std.testing.expectError(error.CorruptFile, extra_mod.Reader.init(image.items));
+    }
+}
+
+test "ZS-509 tiled SIMD MaxSim preserves exactness across slice/file, f32/f16, cosine/dot, overflow fallback, and per-query rescore_multiplier" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    inline for (.{ vectors_mod.Metric.cosine, vectors_mod.Metric.dot }) |metric| {
+        inline for (.{ vectors_mod.Datatype.float32, vectors_mod.Datatype.float16 }) |dt| {
+            inline for (.{ false, true }) |on_disk| {
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                const mem = arena.allocator();
+
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                const dir_path = try tmp.dir.realPathFileAlloc(io, ".", mem);
+
+                var schema = schema_mod.Schema.init(a);
+                defer schema.deinit();
+                const id_fid = try schema.addField(.{ .name = "id", .type = .string, .indexed = true, .stored = true });
+                const mv_fid = try schema.addField(.{
+                    .name = "mv",
+                    .type = .vector,
+                    .vector_kind = .multi_dense,
+                    .dimensions = 13, // non-multiple-of-4 dims to exercise SIMD + scalar tail!
+                    .metric = metric,
+                    .vector_datatype = dt,
+                    .vector_index = .{
+                        .algorithm = .muvera,
+                        .quantization = .scalar8,
+                        .on_disk = on_disk,
+                        .hnsw = .{ .m = 8, .ef_construction = 32 },
+                        .muvera = .{ .num_repetitions = 4, .simhash_projections = 2, .projection_dimensions = 8, .rescore_multiplier = 2 },
+                    },
+                });
+
+                var writer = try @import("../../index/write/writer.zig").IndexWriter.create(a, io, dir_path, &schema);
+                defer writer.deinit();
+
+                const doc_count: usize = 36;
+                const doc_rows: usize = 7; // non-multiple-of-4 doc rows!
+                const dims: usize = 13;
+                var vals_buf = try mem.alloc(f32, doc_count * doc_rows * dims);
+                for (0..doc_count) |d| {
+                    for (0..doc_rows) |r| {
+                        const row_slice = vals_buf[(d * doc_rows + r) * dims ..][0..dims];
+                        for (row_slice, 0..) |*v, k| {
+                            const seed: f32 = @floatFromInt(@as(i32, @intCast((d * 11 + r * 7 + k * 5 + 1) % 29)) - 14);
+                            v.* = if (d == 5 and r < 3) (if (k == r) 2.5 else 0.05 * seed) else 0.1 * seed;
+                        }
+                    }
+                    var id_buf: [16]u8 = undefined;
+                    const id_s = try std.fmt.bufPrint(&id_buf, "d{d}", .{d});
+                    try writer.addDocument(.{ .fields = &.{
+                        .{ .field = id_fid, .value = .{ .string = id_s } },
+                        .{ .field = mv_fid, .value = .{ .vector = .{ .multi_dense = .{ .rows = doc_rows, .values = vals_buf[d * doc_rows * dims ..][0 .. doc_rows * dims] } } } },
+                    } });
+                }
+                try writer.commit();
+
+                var reader = try @import("../../index/read/reader.zig").IndexReader.open(a, io, dir_path);
+                defer reader.deinit();
+
+                // Odd 9 query rows to exercise 4+4+1 query tiles!
+                const q_rows: usize = 9;
+                var q_vals = try mem.alloc(f32, q_rows * dims);
+                for (0..q_rows) |qr| {
+                    const dst = q_vals[qr * dims ..][0..dims];
+                    const src_r = qr % 3;
+                    @memcpy(dst, vals_buf[(5 * doc_rows + src_r) * dims ..][0..dims]);
+                }
+                const q_input: vector_contract.Input = .{ .multi_dense = .{ .rows = q_rows, .values = q_vals } };
+
+                const exact = try reader.vectorSearch(mem, mv_fid, q_input, 5, null, .{ .mode = .exact });
+                const ann_small = try reader.vectorSearch(mem, mv_fid, q_input, 5, null, .{ .mode = .ann, .ef_search = 32, .rescore_multiplier = 2 });
+                const ann_wide = try reader.vectorSearch(mem, mv_fid, q_input, 5, null, .{ .mode = .ann, .ef_search = 64, .rescore_multiplier = 12 });
+                try std.testing.expectEqual(@as(usize, 5), exact.hits.len);
+                try std.testing.expectEqual(@as(usize, 5), ann_small.hits.len);
+                try std.testing.expectEqual(@as(usize, 5), ann_wide.hits.len);
+                try std.testing.expect(ann_wide.stats.rescored_documents >= ann_small.stats.rescored_documents);
+                try std.testing.expectEqual(exact.hits[0].doc_id, ann_wide.hits[0].doc_id);
+                try std.testing.expectApproxEqAbs(exact.hits[0].score, ann_wide.hits[0].score, 1e-4);
+
+                // Invalid rescore_multiplier fails closed!
+                try std.testing.expectError(error.InvalidQuery, reader.vectorSearch(mem, mv_fid, q_input, 5, null, .{ .mode = .ann, .rescore_multiplier = 0 }));
+                try std.testing.expectError(error.InvalidQuery, reader.vectorSearch(mem, mv_fid, q_input, 5, null, .{ .mode = .ann, .rescore_multiplier = 1001 }));
+            }
+        }
+    }
+
+    // Extreme finite f32 values whose f32 dot overflows must recover cleanly via canonical f64 fallback!
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", mem);
+
+        var schema = schema_mod.Schema.init(a);
+        defer schema.deinit();
+        const mv_fid = try schema.addField(.{
+            .name = "mv",
+            .type = .vector,
+            .vector_kind = .multi_dense,
+            .dimensions = 4,
+            .metric = .cosine,
+            .vector_index = .{ .algorithm = .flat },
+        });
+        var writer = try @import("../../index/write/writer.zig").IndexWriter.create(a, io, dir_path, &schema);
+        defer writer.deinit();
+        const huge_doc = [_]f32{ 1e20, 1e20, 1e20, 1e20, -1e20, 1e20, -1e20, 1e20 };
+        try writer.addDocument(.{ .fields = &.{.{ .field = mv_fid, .value = .{ .vector = .{ .multi_dense = .{ .rows = 2, .values = &huge_doc } } } }} });
+        try writer.commit();
+
+        var reader = try @import("../../index/read/reader.zig").IndexReader.open(a, io, dir_path);
+        defer reader.deinit();
+        const huge_q = [_]f32{ 1e20, 1e20, 1e20, 1e20, 1e20, 1e20, 1e20, 1e20 };
+        const res = try reader.vectorSearch(mem, mv_fid, .{ .multi_dense = .{ .rows = 2, .values = &huge_q } }, 1, null, .{ .mode = .exact });
+        try std.testing.expectEqual(@as(usize, 1), res.hits.len);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), res.hits[0].score, 1e-4);
+
+        // Tiny finite f32 cosine vectors (1e-25) whose f32 dot underflows to 0.0 must recover exact 1.0 via f64 fallback!
+        var tmp_tiny = std.testing.tmpDir(.{});
+        defer tmp_tiny.cleanup();
+        const tiny_path = try tmp_tiny.dir.realPathFileAlloc(io, ".", mem);
+        var w_tiny = try @import("../../index/write/writer.zig").IndexWriter.create(a, io, tiny_path, &schema);
+        defer w_tiny.deinit();
+        const tiny_doc = [_]f32{ 1e-25, 1e-25, 1e-25, 1e-25, -1e-25, 1e-25, -1e-25, 1e-25 };
+        try w_tiny.addDocument(.{ .fields = &.{.{ .field = mv_fid, .value = .{ .vector = .{ .multi_dense = .{ .rows = 2, .values = &tiny_doc } } } }} });
+        try w_tiny.commit();
+        var r_tiny = try @import("../../index/read/reader.zig").IndexReader.open(a, io, tiny_path);
+        defer r_tiny.deinit();
+        const tiny_q = [_]f32{ 1e-25, 1e-25, 1e-25, 1e-25, 1e-25, 1e-25, 1e-25, 1e-25 };
+        const res_tiny = try r_tiny.vectorSearch(mem, mv_fid, .{ .multi_dense = .{ .rows = 2, .values = &tiny_q } }, 1, null, .{ .mode = .exact });
+        try std.testing.expectEqual(@as(usize, 1), res_tiny.hits.len);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), res_tiny.hits[0].score, 1e-4);
+    }
+
+    // Corrupt NaN doc vector and corrupt negative d_norm in sumMaxRangeWide MUST fail closed with CorruptFile!
+    {
+        const RowScorer = vectors_mod.PreparedRows(.cosine, .float32);
+        const stride = comptime vectors_mod.rowStride(4, .cosine, .float32);
+        var raw_rows: [2 * stride]u8 = @splat(0);
+        // Row 0: valid unit-like vector [1, 0, 0, 0] with norm = 1.0
+        raw_rows[0] = 1;
+        std.mem.writeInt(u32, raw_rows[1..5], @bitCast(@as(f32, 1.0)), .little);
+        std.mem.writeInt(u64, raw_rows[17..25], @bitCast(@as(f64, 1.0)), .little);
+        // Row 1: corrupt NaN component with finite norm = 1.0
+        raw_rows[stride] = 1;
+        std.mem.writeInt(u32, raw_rows[stride + 1 ..][0..4], @bitCast(std.math.nan(f32)), .little);
+        std.mem.writeInt(u64, raw_rows[stride + 17 ..][0..8], @bitCast(@as(f64, 1.0)), .little);
+
+        const q0 = [_]f32{ 1, 0, 0, 0 };
+        const q1 = [_]f32{ 0, 1, 0, 0 };
+        const q_rows = [_]RowScorer{
+            .{ .rows = .{ .slice = .{ .ptr = @ptrCast(raw_rows[0..].ptr), .len = raw_rows.len } }, .dimensions = 4, .num_docs = 2, .values = &q0, .squared_norm = 1.0 },
+            .{ .rows = .{ .slice = .{ .ptr = @ptrCast(raw_rows[0..].ptr), .len = raw_rows.len } }, .dimensions = 4, .num_docs = 2, .values = &q1, .squared_norm = 1.0 },
+        };
+        var exec = vector_contract.Execution{ .options = .{} };
+        const g = MultiScorer(RowScorer).SharedPairGuard{ .execution = &exec, .dimensions = 4 };
+        try std.testing.expectError(error.CorruptFile, RowScorer.sumMaxRangeWide(false, &q_rows, 0, 2, &g));
+
+        // Corrupt negative d_norm (-1.0) on Row 1 must also fail closed with CorruptFile!
+        std.mem.writeInt(u32, raw_rows[stride + 1 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
+        std.mem.writeInt(u64, raw_rows[stride + 17 ..][0..8], @bitCast(@as(f64, -1.0)), .little);
+        try std.testing.expectError(error.CorruptFile, RowScorer.sumMaxRangeWide(false, &q_rows, 0, 2, &g));
+
+        // SharedPairGuard with parent scope must decline batching so failing parent never leaves phantom charge on child!
+        var parent_scope = execution_mod.Scope{ .cancelled = null, .max_work = 3 };
+        var child_scope = execution_mod.Scope{ .cancelled = null, .max_work = 100 };
+        child_scope.enterWithParent(&parent_scope);
+        defer child_scope.leave();
+        var exec_parent = vector_contract.Execution{ .options = .{} };
+        const g_parent = MultiScorer(RowScorer).SharedPairGuard{ .execution = &exec_parent, .dimensions = 4 };
+        try std.testing.expect(!g_parent.tryChargeBatch(4));
+        try std.testing.expectEqual(@as(usize, 0), child_scope.work.load(.monotonic));
     }
 }

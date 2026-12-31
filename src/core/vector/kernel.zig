@@ -321,6 +321,61 @@ pub fn rawRows8(comptime metric: Metric, row_a: []const u8, row_b: []const u8) f
     };
 }
 
+/// Register-tiled f32 SIMD dot-product micro-kernel for multi-vector MaxSim rescoring.
+/// Computes `D` document rows against `Q` query rows in a single pass over the document
+/// bytes (`FloatT` = `f32` or `f16`), reusing loaded query/document vectors across the
+/// tile to saturate NEON/SSE/AVX FMA pipelines with zero heap allocation.
+/// Callers check `std.math.isFinite` on outputs and fall back to canonical `f64`
+/// `raw`/`raw16` on any extreme finite `f32` overflow or corrupt `NaN`/`Inf`.
+pub inline fn dotTileFloat(
+    comptime FloatT: type,
+    comptime Q: usize,
+    comptime D: usize,
+    dims: usize,
+    doc_rows: [D][]const u8,
+    queries: [Q][*]const f32,
+) [D][Q]f32 {
+    const IntT = if (FloatT == f32) u32 else u16;
+    const F = @Vector(4, f32);
+    const FV = @Vector(4, FloatT);
+    var acc: [D][Q]F = @splat(@splat(@splat(0)));
+    var wa: [D][]align(1) const IntT = undefined;
+    inline for (0..D) |r| {
+        wa[r] = std.mem.bytesAsSlice(IntT, doc_rows[r]);
+    }
+    var i: usize = 0;
+    while (dims - i >= 4) : (i += 4) {
+        var qv: [Q]F = undefined;
+        inline for (0..Q) |q| {
+            qv[q] = queries[q][i..][0..4].*;
+        }
+        inline for (0..D) |r| {
+            const raw_d: FV = @bitCast(loadLeWords(IntT, 4, wa[r], i));
+            const dv: F = if (FloatT == f32) raw_d else @floatCast(raw_d);
+            inline for (0..Q) |q| {
+                acc[r][q] = @mulAdd(F, dv, qv[q], acc[r][q]);
+            }
+        }
+    }
+    var out: [D][Q]f32 = undefined;
+    inline for (0..D) |r| {
+        inline for (0..Q) |q| {
+            out[r][q] = @reduce(.Add, acc[r][q]);
+        }
+    }
+    while (i < dims) : (i += 1) {
+        inline for (0..D) |r| {
+            const bits = wa[r][i];
+            const raw_d: FloatT = @bitCast(if (builtin.cpu.arch.endian() == .big) @byteSwap(bits) else bits);
+            const dv: f32 = if (FloatT == f32) raw_d else @floatCast(raw_d);
+            inline for (0..Q) |q| {
+                out[r][q] = @mulAdd(f32, dv, queries[q][i], out[r][q]);
+            }
+        }
+    }
+    return out;
+}
+
 test "navigation kernel preserves f32 lanes tails and finite checks" {
     const stored = [_]f32{ 1, -2, 3, 4, -5, 6, 7, -8, 9 };
     const requested = [_]f32{ 9, 8, -7, 6, 5, -4, 3, 2, -1 };
@@ -485,5 +540,41 @@ test "ZS-362 raw8 clamps negative and out-of-range f32 queries safely across SIM
         const actual = raw8(m, &row, &query);
         const expected = raw8(m, &row, &clamped_q);
         try std.testing.expectEqual(expected, actual);
+    }
+}
+
+test "ZS-509 dotTileFloat matches canonical f64 across f32/f16, unaligned offsets, and tail dims" {
+    inline for (.{ f32, f16 }) |FloatT| {
+        const IntT = if (FloatT == f32) u32 else u16;
+        const eb = @sizeOf(IntT);
+        for ([_]usize{ 1, 3, 4, 5, 17, 64 }) |dims| {
+            var doc_storage: [4][1 + 64 * 4]u8 = undefined;
+            var doc_slices: [4][]const u8 = undefined;
+            var q_storage: [4][64]f32 = undefined;
+            var q_ptrs: [4][*]const f32 = undefined;
+            for (0..4) |r| {
+                for (0..dims) |d| {
+                    const v: FloatT = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + d * 7 + 3) % 23)) - 11)) * 0.25);
+                    std.mem.writeInt(IntT, doc_storage[r][1 + d * eb ..][0..eb], @bitCast(v), .little);
+                }
+                doc_slices[r] = doc_storage[r][1 .. 1 + dims * eb];
+            }
+            for (0..4) |q| {
+                for (0..dims) |d| {
+                    q_storage[q][d] = @as(f32, @floatFromInt(@as(i32, @intCast((q * 13 + d * 5 + 1) % 19)) - 9)) * 0.3;
+                }
+                q_ptrs[q] = &q_storage[q];
+            }
+            const tiled = dotTileFloat(FloatT, 4, 4, dims, doc_slices, q_ptrs);
+            for (0..4) |r| {
+                for (0..4) |q| {
+                    const ref = if (FloatT == f32)
+                        raw(.dot, false, doc_slices[r], q_storage[q][0..dims]).dot
+                    else
+                        raw16(.dot, false, doc_slices[r], q_storage[q][0..dims]).dot;
+                    try std.testing.expectApproxEqAbs(ref, @as(f64, tiled[r][q]), 1e-4);
+                }
+            }
+        }
     }
 }

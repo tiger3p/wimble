@@ -356,6 +356,23 @@ int32_t wimble_multi_vector_search(
     size_t* out_count
 );
 
+int32_t wimble_multi_vector_search_ex(
+    const WimbleReader* reader,
+    WimbleWorkspace* ws,
+    uint16_t field_id,
+    const float* vec_ptr,
+    size_t rows,
+    size_t dim,
+    const char* filter_ptr,
+    size_t filter_len,
+    uint32_t top_k,
+    uint8_t mode,
+    uint32_t ef_search,
+    uint16_t rescore_multiplier,
+    const WimbleHit** out_hits,
+    size_t* out_count
+);
+
 int32_t wimble_hybrid_f32(
     const WimbleReader* reader,
     WimbleWorkspace* ws,

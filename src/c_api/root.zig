@@ -1060,7 +1060,7 @@ export fn wimble_sparse_search(
     return @intFromEnum(Status.ok);
 }
 
-export fn wimble_multi_vector_search(
+export fn wimble_multi_vector_search_ex(
     reader_ptr: ?*const WimbleReader,
     ws_ptr: ?*WimbleWorkspace,
     field_id: u16,
@@ -1071,6 +1071,8 @@ export fn wimble_multi_vector_search(
     filter_len: usize,
     top_k: u32,
     mode: u8,
+    ef_search: u32,
+    rescore_multiplier: u16,
     out_hits: ?*?[*]const WimbleHit,
     out_count: ?*usize,
 ) callconv(.c) i32 {
@@ -1090,14 +1092,35 @@ export fn wimble_multi_vector_search(
     const f_raw = cBufSlice(filter_ptr, filter_len) orelse return @intFromEnum(Status.invalid_arg);
     const vec_mode = parseVecMode(mode) catch |err| return mapError(err);
 
+    var opts: wimble.vector.SearchOptions = .{ .mode = vec_mode };
+    if (ef_search > 0) opts.ef_search = ef_search;
+    if (rescore_multiplier > 0) opts.rescore_multiplier = rescore_multiplier;
+
     const arena = ws.resetScratch();
     const filt = parseOptionalFilter(arena, &h.reader.schema, f_raw) catch |err| return mapError(err);
-    const res = h.reader.vectorSearch(arena, field_id, .{ .multi_dense = .{ .values = vec, .rows = @intCast(rows) } }, top_k, filt, .{ .mode = vec_mode }) catch |err| return mapError(err);
+    const res = h.reader.vectorSearch(arena, field_id, .{ .multi_dense = .{ .values = vec, .rows = @intCast(rows) } }, top_k, filt, opts) catch |err| return mapError(err);
     copyHitsToWorkspace(ws, res.hits) catch |err| return mapError(err);
 
     oh.* = if (ws.hits.items.len > 0) ws.hits.items.ptr else null;
     oc.* = ws.hits.items.len;
     return @intFromEnum(Status.ok);
+}
+
+export fn wimble_multi_vector_search(
+    reader_ptr: ?*const WimbleReader,
+    ws_ptr: ?*WimbleWorkspace,
+    field_id: u16,
+    vec_ptr: ?[*]const f32,
+    rows: usize,
+    dim: usize,
+    filter_ptr: ?[*]const u8,
+    filter_len: usize,
+    top_k: u32,
+    mode: u8,
+    out_hits: ?*?[*]const WimbleHit,
+    out_count: ?*usize,
+) callconv(.c) i32 {
+    return wimble_multi_vector_search_ex(reader_ptr, ws_ptr, field_id, vec_ptr, rows, dim, filter_ptr, filter_len, top_k, mode, 0, 0, out_hits, out_count);
 }
 
 export fn wimble_hybrid_f32(
@@ -1568,6 +1591,8 @@ test "zero-copy binary C ABI lifecycle: writer, batch, lock-free reader, workspa
     // Direct 2D multi-vector MUVERA search + hybrid multi-vector search
     const qmv = [_]f32{ 0.05, 0.99, 0.0, 0.12, 0.88, 0.25 };
     try std.testing.expectEqual(@as(i32, 0), wimble_multi_vector_search(reader, ws, colbert_fid, &qmv, 2, 3, "", 0, 2, 2, &hits_ptr, &hit_count));
+    try std.testing.expectEqual(@as(usize, 2), hit_count);
+    try std.testing.expectEqual(@as(i32, 0), wimble_multi_vector_search_ex(reader, ws, colbert_fid, &qmv, 2, 3, "", 0, 2, 2, 64, 16, &hits_ptr, &hit_count));
     try std.testing.expectEqual(@as(usize, 2), hit_count);
     try std.testing.expectEqual(@as(u32, 1), hits_ptr.?[0].doc_id);
 

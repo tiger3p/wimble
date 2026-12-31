@@ -810,24 +810,79 @@ pub fn PreparedRows(comptime metric: Metric, comptime datatype: Datatype) type {
         }
 
         /// Score all query rows against one document's token range `[first, first + count)`.
-        /// For `.file` (paged / `on_disk` / encrypted) backings, reads each document token
-        /// chunk once into stack scratch and updates all query-row maxima in one pass,
-        /// avoiding `Q`-fold redundant `pread` / decryption syscalls while preserving
-        /// bit-identical `f64` summation order and exact per-pair work accounting.
+        /// Single unified path for BOTH `.slice` (mmap) and `.file` (paged / `on_disk` / encrypted):
+        /// - For `.float32` / `.float16` on `.dot` / `.cosine` with `2..256` query rows, runs
+        ///   register-tiled `dotTileFloat` SIMD (4×4 on aarch64, 4×2 on x86_64) in one pass
+        ///   over document tokens with precomputed per-row inverse norms (`D` sqrts instead of
+        ///   `Q * D`), falling back to canonical `f64` on any non-finite tile and to exact
+        ///   per-pair guarding whenever remaining work/distance budget is tighter than `Q * D`.
+        /// - For other metrics/datatypes on `.file`, reads each token chunk once per pass.
         pub fn sumMaxRangeWide(comptime validated: bool, query_rows: []const @This(), first: u32, count: u32, guard: anytype) !f64 {
-            if (query_rows.len == 0) return 0;
-            if (query_rows[0].rows == .slice or query_rows.len == 1 or query_rows.len > 256) {
+            const q_len = query_rows.len;
+            if (q_len == 0) return 0;
+            const first_qr = &query_rows[0];
+            if (!validated and (count == 0 or first >= first_qr.num_docs or count > first_qr.num_docs - first)) return error.InvalidVector;
+            if (q_len == 1 or q_len > 256) {
                 var sum: f64 = 0;
                 for (query_rows) |*qr| sum += try qr.maxRangeWideImpl(validated, first, count, guard);
                 return sum;
             }
-            const first_qr = &query_rows[0];
-            if (!validated and (count == 0 or first >= first_qr.num_docs or count > first_qr.num_docs - first)) return error.InvalidVector;
             const stride = first_qr.resolvedStride();
-            const pf = first_qr.rows.file;
+            const use_tiled = comptime (metric == .dot or metric == .cosine) and (datatype == .float32 or datatype == .float16);
+            if (use_tiled) {
+                const pairs = std.math.mul(usize, q_len, count) catch 0;
+                const batch_charged = if (pairs != 0 and @hasDecl(@TypeOf(guard.*), "tryChargeBatch"))
+                    guard.tryChargeBatch(pairs)
+                else
+                    false;
+                if (batch_charged) {
+                    var bests: [256]f64 = undefined;
+                    var q_ptrs: [256][*]const f32 = undefined;
+                    var inv_q_norms: [256]f64 = undefined;
+                    for (query_rows, 0..) |*qr, q_idx| {
+                        bests[q_idx] = -std.math.inf(f64);
+                        q_ptrs[q_idx] = qr.values;
+                        if (metric == .cosine) {
+                            if (!std.math.isFinite(qr.squared_norm) or !(qr.squared_norm > 0)) return error.InvalidVector;
+                            inv_q_norms[q_idx] = 1.0 / @sqrt(qr.squared_norm);
+                        }
+                    }
+                    const dims: usize = first_qr.dimensions;
+                    switch (first_qr.rows) {
+                        .slice => |s| {
+                            const bytes = @as([*]const u8, @ptrCast(s.ptr))[0..s.len];
+                            const block = bytes[@as(usize, first) * stride ..][0 .. @as(usize, count) * stride];
+                            try scoreTiledBlock(validated, block, count, dims, stride, query_rows, q_ptrs[0..q_len], inv_q_norms[0..q_len], bests[0..q_len]);
+                        },
+                        .file => |pf| {
+                            var chunk_buf: [2 * max_row_bytes]u8 = undefined;
+                            const batch_cap: usize = @max(@as(usize, 1), chunk_buf.len / stride);
+                            var done: usize = 0;
+                            while (done < count) {
+                                const batch: usize = @min(batch_cap, @as(usize, count) - done);
+                                const byte_len = batch * stride;
+                                pf.readExact(@as(u64, first + @as(u32, @intCast(done))) * stride, chunk_buf[0..byte_len]) catch return error.CorruptFile;
+                                try scoreTiledBlock(validated, chunk_buf[0..byte_len], batch, dims, stride, query_rows, q_ptrs[0..q_len], inv_q_norms[0..q_len], bests[0..q_len]);
+                                done += batch;
+                            }
+                        },
+                    }
+                    var sum: f64 = 0;
+                    for (bests[0..q_len]) |b| {
+                        sum += if (metric == .cosine) (1.0 + std.math.clamp(b, -1.0, 1.0)) / 2.0 else b;
+                    }
+                    return sum;
+                }
+            }
 
+            if (first_qr.rows == .slice) {
+                var sum: f64 = 0;
+                for (query_rows) |*qr| sum += try qr.maxRangeWideImpl(validated, first, count, guard);
+                return sum;
+            }
+            const pf = first_qr.rows.file;
             var bests: [256]f64 = undefined;
-            for (bests[0..query_rows.len]) |*b| b.* = -std.math.inf(f64);
+            for (bests[0..q_len]) |*b| b.* = -std.math.inf(f64);
 
             var chunk_buf: [2 * max_row_bytes]u8 = undefined;
             const batch_cap: usize = @max(@as(usize, 1), chunk_buf.len / stride);
@@ -847,8 +902,105 @@ pub fn PreparedRows(comptime metric: Metric, comptime datatype: Datatype) type {
             }
 
             var sum: f64 = 0;
-            for (bests[0..query_rows.len]) |b| sum += b;
+            for (bests[0..q_len]) |b| sum += b;
             return sum;
+        }
+
+        fn scoreTiledBlock(
+            comptime validated: bool,
+            block: []const u8,
+            num_rows: usize,
+            dims: usize,
+            stride: usize,
+            query_rows: []const @This(),
+            q_ptrs: []const [*]const f32,
+            inv_q_norms: []const f64,
+            bests: []f64,
+        ) !void {
+            const builtin = @import("builtin");
+            const doc_tile: usize = if (builtin.cpu.arch == .aarch64) 4 else 2;
+            var d_idx: usize = 0;
+            while (num_rows - d_idx >= doc_tile) : (d_idx += doc_tile) {
+                try scoreTiledDocs(validated, doc_tile, block[d_idx * stride ..][0 .. doc_tile * stride], dims, stride, query_rows, q_ptrs, inv_q_norms, bests);
+            }
+            while (d_idx < num_rows) : (d_idx += 1) {
+                try scoreTiledDocs(validated, 1, block[d_idx * stride ..][0..stride], dims, stride, query_rows, q_ptrs, inv_q_norms, bests);
+            }
+        }
+
+        inline fn scoreTiledDocs(
+            comptime validated: bool,
+            comptime D: usize,
+            rows_bytes: []const u8,
+            dims: usize,
+            stride: usize,
+            query_rows: []const @This(),
+            q_ptrs: []const [*]const f32,
+            inv_q_norms: []const f64,
+            bests: []f64,
+        ) !void {
+            const FloatT = if (datatype == .float32) f32 else f16;
+            const comp_bytes = dims * componentBytes(datatype);
+            var doc_comps: [D][]const u8 = undefined;
+            var inv_d_norms: [D]f64 = undefined;
+            inline for (0..D) |r| {
+                const row = rows_bytes[r * stride ..][0..stride];
+                if (validated) std.debug.assert(row[0] == 1) else if (row[0] != 1) return error.InvalidVector;
+                doc_comps[r] = row[1..][0..comp_bytes];
+                if (metric == .cosine) {
+                    const d_norm: f64 = @bitCast(formats.getU64(row[1..], comp_bytes));
+                    if (!std.math.isFinite(d_norm) or d_norm < 0) return error.CorruptFile;
+                    if (d_norm == 0) return error.InvalidVector;
+                    inv_d_norms[r] = 1.0 / @sqrt(d_norm);
+                }
+            }
+            const q_len = q_ptrs.len;
+            var q_idx: usize = 0;
+            while (q_len - q_idx >= 4) : (q_idx += 4) {
+                const qs = [4][*]const f32{ q_ptrs[q_idx], q_ptrs[q_idx + 1], q_ptrs[q_idx + 2], q_ptrs[q_idx + 3] };
+                const dots = kernel.dotTileFloat(FloatT, 4, D, dims, doc_comps, qs);
+                inline for (0..D) |r| {
+                    const idn: f64 = if (metric == .cosine) inv_d_norms[r] else 0;
+                    inline for (0..4) |q| {
+                        const iqn: f64 = if (metric == .cosine) inv_q_norms[q_idx + q] else 0;
+                        const val = try resolveTiledValue(FloatT, doc_comps[r], query_rows[q_idx + q].values[0..dims], dots[r][q], idn, iqn);
+                        bests[q_idx + q] = @max(bests[q_idx + q], val);
+                    }
+                }
+            }
+            while (q_idx < q_len) : (q_idx += 1) {
+                const qs = [1][*]const f32{q_ptrs[q_idx]};
+                const dots = kernel.dotTileFloat(FloatT, 1, D, dims, doc_comps, qs);
+                const iqn: f64 = if (metric == .cosine) inv_q_norms[q_idx] else 0;
+                inline for (0..D) |r| {
+                    const idn: f64 = if (metric == .cosine) inv_d_norms[r] else 0;
+                    const val = try resolveTiledValue(FloatT, doc_comps[r], query_rows[q_idx].values[0..dims], dots[r][0], idn, iqn);
+                    bests[q_idx] = @max(bests[q_idx], val);
+                }
+            }
+        }
+
+        inline fn resolveTiledValue(
+            comptime FloatT: type,
+            doc_comp: []const u8,
+            q_values: []const f32,
+            dot_f32: f32,
+            inv_d_norm: f64,
+            inv_q_norm: f64,
+        ) !f64 {
+            const needs_fallback = !std.math.isFinite(dot_f32) or
+                (metric == .cosine and dot_f32 == 0 and (inv_d_norm > 1e15 or inv_q_norm > 1e15));
+            const dot_f64: f64 = if (!needs_fallback)
+                @as(f64, dot_f32)
+            else fallback: {
+                const sums = if (FloatT == f32)
+                    kernel.raw(metric, true, doc_comp, q_values)
+                else
+                    kernel.raw16(metric, true, doc_comp, q_values);
+                if (!sums.finite or !std.math.isFinite(sums.dot)) return error.CorruptFile;
+                break :fallback sums.dot;
+            };
+            return if (metric == .cosine) dot_f64 * inv_d_norm * inv_q_norm else dot_f64;
         }
 
         inline fn maxRangeWideImpl(self: *const @This(), comptime validated: bool, first: u32, count: u32, guard: anytype) !f64 {

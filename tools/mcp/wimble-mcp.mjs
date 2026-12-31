@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const SERVER_INFO = {
   name: "wimble-mcp",
-  version: "0.3.0",
+  version: "0.3.1",
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

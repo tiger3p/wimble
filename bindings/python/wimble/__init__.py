@@ -199,9 +199,11 @@ class Reader:
         limit: int = 10,
         mode: int | str | VectorMode = VectorMode.AUTOMATIC,
         fetch_docs: bool = True,
+        ef_search: int = 0,
+        rescore_multiplier: int = 0,
     ) -> list[tuple[Any, ...]]:
         """Run dense, sparse, or multi-vector (MUVERA) search (zero-copy for 1-D and 2-D float32 buffers)."""
-        return self._raw.knn(field, vector, filter, limit, _parse_mode(mode), fetch_docs)
+        return self._raw.knn(field, vector, filter, limit, _parse_mode(mode), fetch_docs, ef_search, rescore_multiplier)
 
     def multi_knn(
         self,
@@ -212,9 +214,11 @@ class Reader:
         limit: int = 10,
         mode: int | str | VectorMode = VectorMode.AUTOMATIC,
         fetch_docs: bool = True,
+        ef_search: int = 0,
+        rescore_multiplier: int = 0,
     ) -> list[tuple[Any, ...]]:
         """Run 2-D `(rows, dim)` multi-vector search (MUVERA / MaxSim; zero-copy for 2-D float32 NumPy / memoryview)."""
-        return self._raw.multi_knn(field, matrix, filter, limit, _parse_mode(mode), fetch_docs)
+        return self._raw.multi_knn(field, matrix, filter, limit, _parse_mode(mode), fetch_docs, ef_search, rescore_multiplier)
 
     def sparse_search(
         self,
@@ -478,8 +482,13 @@ class Index:
         limit: int = 10,
         mode: int | str | VectorMode = VectorMode.AUTOMATIC,
         fetch_docs: bool = True,
+        ef_search: int = 0,
+        rescore_multiplier: int = 0,
     ) -> list[tuple[Any, ...]]:
-        return self.reader.knn(field, vector, filter=filter, limit=limit, mode=mode, fetch_docs=fetch_docs)
+        return self.reader.knn(
+            field, vector, filter=filter, limit=limit, mode=mode,
+            fetch_docs=fetch_docs, ef_search=ef_search, rescore_multiplier=rescore_multiplier,
+        )
 
     def multi_knn(
         self,
@@ -490,8 +499,13 @@ class Index:
         limit: int = 10,
         mode: int | str | VectorMode = VectorMode.AUTOMATIC,
         fetch_docs: bool = True,
+        ef_search: int = 0,
+        rescore_multiplier: int = 0,
     ) -> list[tuple[Any, ...]]:
-        return self.reader.multi_knn(field, matrix, filter=filter, limit=limit, mode=mode, fetch_docs=fetch_docs)
+        return self.reader.multi_knn(
+            field, matrix, filter=filter, limit=limit, mode=mode,
+            fetch_docs=fetch_docs, ef_search=ef_search, rescore_multiplier=rescore_multiplier,
+        )
 
     def hybrid(
         self,
