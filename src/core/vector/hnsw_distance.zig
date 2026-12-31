@@ -68,12 +68,18 @@ pub fn QueryDistance(comptime Source: type, comptime datatype: vectors.Datatype,
         query_norm: f64,
 
         pub inline fn prefetch(self: Self, doc: u32) void {
-            prefetchSlice(self.reader.rowBytes(self.field, doc), 384);
+            const is_slice = if (Source == vectors.ImmutableReader) self.reader.isSlice() else self.reader.source == .slice;
+            if (is_slice) prefetchSlice(self.reader.rowBytes(self.field, doc), 384);
         }
 
         pub inline fn scoreQuery(self: Self, doc: u32) error{CorruptFile}!f64 {
-            const row = self.reader.rowBytes(self.field, doc);
-            return scoreOriginalNavigationRow(metric, datatype, Source != vectors.ImmutableReader, row, self.query, self.query_norm, if (Source == vectors.ImmutableReader and metric == .cosine) self.reader.squaredNorm(self.field, doc) else 0);
+            var row_buf: [16384]u8 = undefined;
+            const row = self.reader.readRowBytes(self.field, doc, &row_buf) catch return error.CorruptFile;
+            const pnorm: f64 = if (Source == vectors.ImmutableReader and metric == .cosine)
+                (self.reader.trySquaredNorm(self.field, doc) catch return error.CorruptFile)
+            else
+                0;
+            return scoreOriginalNavigationRow(metric, datatype, Source != vectors.ImmutableReader, row, self.query, self.query_norm, pnorm);
         }
     };
 }
@@ -119,11 +125,12 @@ pub const ScalarQueryDistance = struct {
     }
     pub inline fn prefetch(self: ScalarQueryDistance, doc: u32) void {
         const navigation: vectors.Reader.Navigation = .{ .scalar8 = self.storage };
-        prefetchSlice(navigation.row(doc, self.dimensions), 512);
+        if (navigation.rowSlice(doc, self.dimensions)) |s| prefetchSlice(s, 512);
     }
     pub fn scoreQuery(self: ScalarQueryDistance, doc: u32) error{CorruptFile}!f64 {
         const navigation: vectors.Reader.Navigation = .{ .scalar8 = self.storage };
-        const row = navigation.row(doc, self.dimensions);
+        var row_buf: [4104]u8 = undefined;
+        const row = navigation.readRow(doc, self.dimensions, &row_buf) catch return error.CorruptFile;
         const doc_scale: f64 = @bitCast(formats.getU64(row, 0));
         if (self.q_i8.len != 0) {
             if (self.metric == .cosine) {
@@ -163,11 +170,13 @@ pub const BinaryQueryDistance = struct {
     }
     pub inline fn prefetch(self: BinaryQueryDistance, doc: u32) void {
         const navigation: vectors.Reader.Navigation = .{ .binary = self.storage };
-        prefetchSlice(navigation.row(doc, self.dimensions), 128);
+        if (navigation.rowSlice(doc, self.dimensions)) |s| prefetchSlice(s, 128);
     }
     pub inline fn scoreQuery(self: BinaryQueryDistance, doc: u32) error{CorruptFile}!i16 {
         const navigation: vectors.Reader.Navigation = .{ .binary = self.storage };
-        return binary.similarity(self.dimensions, navigation.row(doc, self.dimensions), self.query);
+        var row_buf: [512]u8 = undefined;
+        const row = navigation.readRow(doc, self.dimensions, &row_buf) catch return error.CorruptFile;
+        return binary.similarity(self.dimensions, row, self.query);
     }
 };
 
@@ -186,19 +195,21 @@ pub const ProductQueryDistance = struct {
             .product8 => |value| value,
             else => return error.CorruptFile,
         };
-        if (storage.book.len != product.bookBytes(field.dimensions)) return error.CorruptFile;
-        return .{ .storage = storage, .dimensions = field.dimensions, .metric = field.metric, .table = try product.lookup(a, storage.book, query, field.metric, squared_norm) };
+        if (storage.book.len() != product.bookBytes(field.dimensions)) return error.CorruptFile;
+        return .{ .storage = storage, .dimensions = field.dimensions, .metric = field.metric, .table = try product.lookupSource(a, storage.book, query, field.metric, squared_norm) };
     }
     pub fn deinit(self: ProductQueryDistance, a: A) void {
         a.free(self.table);
     }
     pub inline fn prefetch(self: ProductQueryDistance, doc: u32) void {
         const navigation: vectors.Reader.Navigation = .{ .product8 = self.storage };
-        prefetchSlice(navigation.row(doc, self.dimensions), 256);
+        if (navigation.rowSlice(doc, self.dimensions)) |s| prefetchSlice(s, 256);
     }
     pub fn scoreQuery(self: ProductQueryDistance, doc: u32) error{CorruptFile}!f64 {
         const navigation: vectors.Reader.Navigation = .{ .product8 = self.storage };
-        return product.score(self.table, navigation.row(doc, self.dimensions), self.metric);
+        var row_buf: [1032]u8 = undefined;
+        const row = navigation.readRow(doc, self.dimensions, &row_buf) catch return error.CorruptFile;
+        return product.score(self.table, row, self.metric);
     }
 };
 
@@ -250,10 +261,12 @@ pub const RotatedQueryDistance = struct {
     }
     pub inline fn prefetch(self: RotatedQueryDistance, doc: u32) void {
         const navigation: vectors.Reader.Navigation = .{ .rotated4 = self.storage };
-        prefetchSlice(navigation.row(doc, self.dimensions), 512);
+        if (navigation.rowSlice(doc, self.dimensions)) |s| prefetchSlice(s, 512);
     }
     pub inline fn scoreQuery(self: RotatedQueryDistance, doc: u32) !f64 {
         const navigation: vectors.Reader.Navigation = .{ .rotated4 = self.storage };
-        return rotated.scoreFast(self.query_f32, self.query, self.squared_norm, self.query_norm_sqrt, navigation.row(doc, self.dimensions), self.metric);
+        var row_buf: [2064]u8 = undefined;
+        const row = navigation.readRow(doc, self.dimensions, &row_buf) catch return error.CorruptFile;
+        return rotated.scoreFast(self.query_f32, self.query, self.squared_norm, self.query_norm_sqrt, row, self.metric);
     }
 };

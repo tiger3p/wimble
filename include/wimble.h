@@ -75,7 +75,8 @@ typedef enum WimbleValueKind {
     WIMBLE_VAL_BINARY = 7,
     WIMBLE_VAL_JSON = 8,
     WIMBLE_VAL_DENSE_F32 = 9,
-    WIMBLE_VAL_SPARSE_F32 = 10
+    WIMBLE_VAL_SPARSE_F32 = 10,
+    WIMBLE_VAL_MULTI_DENSE_F32 = 11
 } WimbleValueKind;
 
 typedef enum WimbleVectorMode {
@@ -113,10 +114,10 @@ typedef struct WimbleFieldInput {
     /* Scalar / pointer payloads (tagged by `kind`): */
     const uint8_t  *bytes_ptr;  /* STRING, BINARY, JSON */
     size_t          bytes_len;
-    const float    *f32_ptr;    /* DENSE_F32, SPARSE_F32 values */
+    const float    *f32_ptr;    /* DENSE_F32, SPARSE_F32, MULTI_DENSE_F32 values */
     const uint32_t *u32_ptr;    /* SPARSE_F32 indices */
-    size_t          vec_len;    /* element count for DENSE_F32 / SPARSE_F32 */
-    uint64_t        u64_val;    /* U64, BOOL (0/1) */
+    size_t          vec_len;    /* element count (rows * dim for MULTI_DENSE_F32) */
+    uint64_t        u64_val;    /* U64, BOOL (0/1), or row count for MULTI_DENSE_F32 */
     int64_t         i64_val;    /* I64, DATE_MICROS */
     double          f64_val;    /* F64, F32 */
 } WimbleFieldInput;
@@ -132,10 +133,10 @@ typedef struct WimbleStoredField {
     uint8_t         _reserved[5];
     const uint8_t  *bytes_ptr;  /* STRING, BINARY, JSON (borrows from ws) */
     size_t          bytes_len;
-    const float    *f32_ptr;    /* DENSE_F32, SPARSE_F32 values (borrows from ws) */
+    const float    *f32_ptr;    /* DENSE_F32, SPARSE_F32, MULTI_DENSE_F32 values (borrows from ws) */
     const uint32_t *u32_ptr;    /* SPARSE_F32 indices (borrows from ws) */
-    size_t          vec_len;
-    uint64_t        u64_val;
+    size_t          vec_len;    /* element count (rows * dim for MULTI_DENSE_F32) */
+    uint64_t        u64_val;    /* U64, BOOL (0/1), or row count for MULTI_DENSE_F32 */
     int64_t         i64_val;
     double          f64_val;
 } WimbleStoredField;
@@ -340,6 +341,21 @@ int32_t wimble_sparse_search(
     size_t* out_count
 );
 
+int32_t wimble_multi_vector_search(
+    const WimbleReader* reader,
+    WimbleWorkspace* ws,
+    uint16_t field_id,
+    const float* vec_ptr,
+    size_t rows,
+    size_t dim,
+    const char* filter_ptr,
+    size_t filter_len,
+    uint32_t top_k,
+    uint8_t mode,
+    const WimbleHit** out_hits,
+    size_t* out_count
+);
+
 int32_t wimble_hybrid_f32(
     const WimbleReader* reader,
     WimbleWorkspace* ws,
@@ -347,6 +363,46 @@ int32_t wimble_hybrid_f32(
     size_t query_len,
     uint16_t field_id,
     const float* vec_ptr,
+    size_t dim,
+    const char* filter_ptr,
+    size_t filter_len,
+    uint32_t top_k,
+    float rrf_k,
+    float lexical_weight,
+    float vector_weight,
+    uint8_t mode,
+    const WimbleHit** out_hits,
+    size_t* out_count
+);
+
+int32_t wimble_hybrid_sparse_f32(
+    const WimbleReader* reader,
+    WimbleWorkspace* ws,
+    const char* query_ptr,
+    size_t query_len,
+    uint16_t field_id,
+    const uint32_t* indices_ptr,
+    const float* values_ptr,
+    size_t len,
+    const char* filter_ptr,
+    size_t filter_len,
+    uint32_t top_k,
+    float rrf_k,
+    float lexical_weight,
+    float vector_weight,
+    uint8_t mode,
+    const WimbleHit** out_hits,
+    size_t* out_count
+);
+
+int32_t wimble_hybrid_multi_f32(
+    const WimbleReader* reader,
+    WimbleWorkspace* ws,
+    const char* query_ptr,
+    size_t query_len,
+    uint16_t field_id,
+    const float* vec_ptr,
+    size_t rows,
     size_t dim,
     const char* filter_ptr,
     size_t filter_len,

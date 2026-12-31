@@ -88,6 +88,7 @@ pub const vector = struct {
         pub const Datatype = engine.vector_config.Datatype;
         pub const SparseModifier = engine.vector_config.SparseModifier;
         pub const Hnsw = engine.vector_config.Hnsw;
+        pub const Muvera = engine.vector_config.Muvera;
         pub const Config = engine.vector_config.Config;
     };
 };

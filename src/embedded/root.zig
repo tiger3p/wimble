@@ -8,7 +8,7 @@ const wimble = @import("wimble");
 
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.2.2";
+pub const version = "0.3.0";
 
 pub const EmbeddedError = error{
     InvalidSchema,
@@ -235,34 +235,31 @@ pub const Index = struct {
             const vec_mode = try parseVectorSearchMode(try optString(vobj, "mode"));
             const vec_opts: wimble.vector.SearchOptions = .{ .mode = vec_mode };
 
-            if (vobj.get("indices") != null) {
-                // Sparse vector search.
-                const sp = try parseSparseVector(arena, vobj);
-                const res = try reader.vectorSearch(arena, fid, .{ .sparse = sp }, limit, filter_q, vec_opts);
+            const vec_input: @FieldType(wimble.Value, "vector") = switch (fdef.vector_kind) {
+                .sparse => .{ .sparse = try parseSparseVector(arena, vobj) },
+                .multi_dense => .{ .multi_dense = try parseMultiDenseVector(arena, fdef.dimensions, vobj.get("values") orelse return error.InvalidQuery) },
+                .dense => .{ .dense = try parseDenseVector(arena, vobj.get("values") orelse return error.InvalidQuery) },
+            };
+
+            const has_lexical = query_str != null and std.mem.trim(u8, query_str.?, " \t\r\n").len > 0;
+            if (has_lexical) {
+                const lex_q = try wimble.query_parser.parse(arena, &reader.schema, std.mem.trim(u8, query_str.?, " \t\r\n"));
+                base_query = try combineWithFilter(arena, lex_q, filter_q);
+                var h_opts: wimble.HybridOptions = .{ .vector_search = vec_opts };
+                if (vobj.get("hybrid")) |hv| {
+                    if (hv != .object) return error.InvalidQuery;
+                    if (hv.object.get("rrf_k")) |rk| h_opts.rrf_k = try jsonNumberF32(rk);
+                    if (hv.object.get("lexical_weight")) |lw| h_opts.lexical_weight = try jsonNumberF32(lw);
+                    if (hv.object.get("vector_weight")) |vw| h_opts.vector_weight = try jsonNumberF32(vw);
+                    if (hv.object.get("lexical_candidates")) |lc| h_opts.lexical_candidates = try jsonPositiveUsize(lc);
+                    if (hv.object.get("vector_candidates")) |vc| h_opts.vector_candidates = try jsonPositiveUsize(vc);
+                }
+                hits = try reader.hybridInput(arena, lex_q, fid, vec_input, limit, filter_q, h_opts);
+                total_hits = hits.len;
+            } else {
+                const res = try reader.vectorSearch(arena, fid, vec_input, limit, filter_q, vec_opts);
                 hits = res.hits;
                 total_hits = res.hits.len;
-            } else {
-                const dense_vals = try parseDenseVector(arena, vobj.get("values") orelse return error.InvalidQuery);
-                const has_lexical = query_str != null and std.mem.trim(u8, query_str.?, " \t\r\n").len > 0;
-                if (has_lexical) {
-                    const lex_q = try wimble.query_parser.parse(arena, &reader.schema, std.mem.trim(u8, query_str.?, " \t\r\n"));
-                    base_query = try combineWithFilter(arena, lex_q, filter_q);
-                    var h_opts: wimble.HybridOptions = .{ .vector_search = vec_opts };
-                    if (vobj.get("hybrid")) |hv| {
-                        if (hv != .object) return error.InvalidQuery;
-                        if (hv.object.get("rrf_k")) |rk| h_opts.rrf_k = try jsonNumberF32(rk);
-                        if (hv.object.get("lexical_weight")) |lw| h_opts.lexical_weight = try jsonNumberF32(lw);
-                        if (hv.object.get("vector_weight")) |vw| h_opts.vector_weight = try jsonNumberF32(vw);
-                        if (hv.object.get("lexical_candidates")) |lc| h_opts.lexical_candidates = try jsonPositiveUsize(lc);
-                        if (hv.object.get("vector_candidates")) |vc| h_opts.vector_candidates = try jsonPositiveUsize(vc);
-                    }
-                    hits = try reader.hybrid(arena, lex_q, fid, dense_vals, limit, filter_q, h_opts);
-                    total_hits = hits.len;
-                } else {
-                    const res = try reader.knnSearch(arena, fid, dense_vals, limit, filter_q, vec_opts);
-                    hits = res.hits;
-                    total_hits = res.hits.len;
-                }
             }
         } else {
             const lex_q = try parseQueryOrAll(arena, &reader.schema, query_str orelse "*");
@@ -417,15 +414,21 @@ pub fn parseSchemaJson(gpa: Allocator, raw: []const u8) !wimble.Schema {
                 if (dv != .integer or dv.integer < 0 or dv.integer > std.math.maxInt(u16)) return error.InvalidSchema;
                 def.dimensions = @intCast(dv.integer);
             }
-            if (def.vector_kind == .dense and def.dimensions == 0) return error.InvalidSchema;
+            if ((def.vector_kind == .dense or def.vector_kind == .multi_dense) and def.dimensions == 0) return error.InvalidSchema;
             if (try optString(obj, "metric")) |ms| {
                 def.metric = parseMetric(ms) orelse return error.InvalidSchema;
+            }
+            if (try optString(obj, "vector_datatype")) |dts| {
+                def.vector_datatype = parseDatatype(dts) orelse return error.InvalidSchema;
             }
             if (try optString(obj, "algorithm")) |as| {
                 def.vector_index.algorithm = parseVectorAlgo(as) orelse return error.InvalidSchema;
             }
             if (try optString(obj, "quantization")) |qs| {
                 def.vector_index.quantization = parseQuantization(qs) orelse return error.InvalidSchema;
+            }
+            if (obj.get("on_disk")) |odv| {
+                def.vector_index.on_disk = try jsonBool(odv);
             }
             if (obj.get("m")) |mv| {
                 if (mv != .integer or mv.integer < 2 or mv.integer > 64) return error.InvalidSchema;
@@ -434,6 +437,30 @@ pub fn parseSchemaJson(gpa: Allocator, raw: []const u8) !wimble.Schema {
             if (obj.get("ef_construction")) |efv| {
                 if (efv != .integer or efv.integer < 2 or efv.integer > std.math.maxInt(u16)) return error.InvalidSchema;
                 def.vector_index.hnsw.ef_construction = @intCast(efv.integer);
+            }
+            if (obj.get("muvera")) |mv_obj| {
+                if (mv_obj != .object) return error.InvalidSchema;
+                const m = mv_obj.object;
+                if (m.get("num_repetitions")) |rv| {
+                    if (rv != .integer or rv.integer < 1 or rv.integer > 64) return error.InvalidSchema;
+                    def.vector_index.muvera.num_repetitions = @intCast(rv.integer);
+                }
+                if (m.get("simhash_projections")) |sv| {
+                    if (sv != .integer or sv.integer < 1 or sv.integer > 8) return error.InvalidSchema;
+                    def.vector_index.muvera.simhash_projections = @intCast(sv.integer);
+                }
+                if (m.get("projection_dimensions")) |pv| {
+                    if (pv != .integer or pv.integer < 1 or pv.integer > 4096) return error.InvalidSchema;
+                    def.vector_index.muvera.projection_dimensions = @intCast(pv.integer);
+                }
+                if (m.get("rescore_multiplier")) |rmv| {
+                    if (rmv != .integer or rmv.integer < 1 or rmv.integer > 255) return error.InvalidSchema;
+                    def.vector_index.muvera.rescore_multiplier = @intCast(rmv.integer);
+                }
+                if (m.get("seed")) |sdv| {
+                    if (sdv != .integer or sdv.integer < 0) return error.InvalidSchema;
+                    def.vector_index.muvera.seed = @intCast(sdv.integer);
+                }
             }
             if (try optString(obj, "sparse_modifier")) |sms| {
                 def.sparse_modifier = parseSparseModifier(sms) orelse return error.InvalidSchema;
@@ -475,6 +502,20 @@ pub fn serializeSchemaJson(gpa: Allocator, schema: *const wimble.Schema) ![]u8 {
                 @tagName(f.vector_index.algorithm),
                 @tagName(f.vector_index.quantization),
             });
+            if (f.vector_datatype != .float32) {
+                try out.print(gpa, ",\"vector_datatype\":\"{s}\"", .{@tagName(f.vector_datatype)});
+            }
+            if (f.vector_index.on_disk) {
+                try out.appendSlice(gpa, ",\"on_disk\":true");
+            }
+            if (f.vector_index.algorithm == .muvera) {
+                const mv = f.vector_index.muvera;
+                try out.print(
+                    gpa,
+                    ",\"muvera\":{{\"num_repetitions\":{d},\"simhash_projections\":{d},\"projection_dimensions\":{d},\"rescore_multiplier\":{d},\"seed\":{d}}}",
+                    .{ mv.num_repetitions, mv.simhash_projections, mv.projection_dimensions, mv.rescore_multiplier, mv.seed },
+                );
+            }
         }
         try out.append(gpa, '}');
     }
@@ -558,8 +599,24 @@ fn parseVectorFieldValue(arena: Allocator, def: wimble.FieldDef, val: std.json.V
             if (val != .object) return error.FieldTypeMismatch;
             break :blk .{ .sparse = try parseSparseVector(arena, val.object) };
         },
-        .multi_dense => error.InvalidDocument,
+        .multi_dense => .{ .multi_dense = try parseMultiDenseVector(arena, def.dimensions, val) },
     };
+}
+
+fn parseMultiDenseVector(arena: Allocator, dimensions: u16, val: std.json.Value) !wimble.vector.MultiDense {
+    if (dimensions == 0 or val != .array or val.array.items.len == 0 or val.array.items.len > std.math.maxInt(u32)) return error.InvalidDocument;
+    const rows = val.array.items.len;
+    const total = std.math.mul(usize, rows, dimensions) catch return error.InvalidDocument;
+    const out = try arena.alloc(f32, total);
+    for (val.array.items, 0..) |row_val, r| {
+        if (row_val != .array or row_val.array.items.len != dimensions) return error.InvalidDocument;
+        for (row_val.array.items, 0..) |item, d| {
+            const f = try jsonNumberF32(item);
+            if (!std.math.isFinite(f)) return error.InvalidDocument;
+            out[r * dimensions + d] = f;
+        }
+    }
+    return .{ .values = out, .rows = @intCast(rows) };
 }
 
 fn parseDenseVector(arena: Allocator, val: std.json.Value) ![]const f32 {
@@ -709,7 +766,24 @@ fn appendTypedValueJson(out: *std.ArrayList(u8), gpa: Allocator, value: wimble.V
                 }
                 try out.appendSlice(gpa, "]}");
             },
-            .multi_dense => try out.appendSlice(gpa, "null"),
+            .multi_dense => |md| {
+                if (md.rows == 0 or md.values.len % md.rows != 0) {
+                    try out.appendSlice(gpa, "[]");
+                } else {
+                    const dim = md.values.len / md.rows;
+                    try out.append(gpa, '[');
+                    for (0..md.rows) |r| {
+                        if (r != 0) try out.append(gpa, ',');
+                        try out.append(gpa, '[');
+                        for (0..dim) |d| {
+                            if (d != 0) try out.append(gpa, ',');
+                            try appendFiniteFloat(out, gpa, md.values[r * dim + d]);
+                        }
+                        try out.append(gpa, ']');
+                    }
+                    try out.append(gpa, ']');
+                }
+            },
         },
         else => try out.appendSlice(gpa, "null"),
     }
@@ -866,6 +940,7 @@ fn parseMetric(s: []const u8) ?@TypeOf((wimble.FieldDef{ .name = "", .type = .ve
 fn parseVectorAlgo(s: []const u8) ?wimble.vector.config.Algorithm {
     if (std.mem.eql(u8, s, "hnsw")) return .hnsw;
     if (std.mem.eql(u8, s, "flat")) return .flat;
+    if (std.mem.eql(u8, s, "muvera")) return .muvera;
     return null;
 }
 
@@ -881,6 +956,13 @@ fn parseQuantization(s: []const u8) ?wimble.vector.config.Quantization {
 fn parseSparseModifier(s: []const u8) ?wimble.vector.config.SparseModifier {
     if (std.mem.eql(u8, s, "none")) return .none;
     if (std.mem.eql(u8, s, "idf")) return .idf;
+    return null;
+}
+
+fn parseDatatype(s: []const u8) ?wimble.vector.config.Datatype {
+    if (std.mem.eql(u8, s, "float32")) return .float32;
+    if (std.mem.eql(u8, s, "float16")) return .float16;
+    if (std.mem.eql(u8, s, "uint8")) return .uint8;
     return null;
 }
 
@@ -971,4 +1053,57 @@ test "embedded Index full lifecycle: lexical, vector knn, hybrid, sort, aggs, de
     const schema_out = try reopened.schemaJson();
     defer a.free(schema_out);
     try std.testing.expect(std.mem.indexOf(u8, schema_out, "\"embedding\"") != null);
+}
+
+test "embedded Index multi_dense MUVERA + on_disk schema, ingest, knn, hybrid, stored roundtrip, and check" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_abs);
+    const idx_path = try std.fs.path.join(a, &.{ dir_abs, "idx_muvera" });
+    defer a.free(idx_path);
+
+    const schema_json =
+        \\{
+        \\  "fields": [
+        \\    {"name": "id", "type": "string", "indexed": true, "stored": true, "fast": true},
+        \\    {"name": "title", "type": "text", "stored": true},
+        \\    {"name": "colbert", "type": "vector", "vector_kind": "multi_dense", "dimensions": 3, "metric": "cosine", "algorithm": "muvera", "quantization": "scalar8", "on_disk": true, "muvera": {"num_repetitions": 4, "simhash_projections": 2, "projection_dimensions": 3, "rescore_multiplier": 4}}
+        \\  ]
+        \\}
+    ;
+
+    var idx = try Index.create(a, io, idx_path, schema_json);
+    defer idx.deinit();
+
+    const added = try idx.addJson(
+        \\[
+        \\  {"id": "m1", "title": "ColBERT late interaction search", "colbert": [[0.95, 0.05, 0.0], [0.85, 0.15, 0.1]]},
+        \\  {"id": "m2", "title": "MUVERA fixed dimensional encoding", "colbert": [[0.05, 0.95, 0.05], [0.1, 0.85, 0.25]]}
+        \\]
+    );
+    try std.testing.expectEqual(@as(u64, 2), added);
+    try idx.commit();
+
+    const mv_res = try idx.searchJson(
+        \\{"vector": {"field": "colbert", "values": [[0.05, 0.98, 0.05], [0.1, 0.88, 0.2]], "mode": "ann"}, "limit": 2}
+    );
+    defer a.free(mv_res);
+    try std.testing.expect(std.mem.indexOf(u8, mv_res, "\"id\":\"m2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mv_res, "\"colbert\":[[") != null);
+
+    const hyb_res = try idx.searchJson(
+        \\{"query": "colbert", "vector": {"field": "colbert", "values": [[0.95, 0.05, 0.0], [0.85, 0.15, 0.1]], "mode": "ann", "hybrid": {"rrf_k": 60}}, "limit": 2}
+    );
+    defer a.free(hyb_res);
+    try std.testing.expect(std.mem.indexOf(u8, hyb_res, "\"id\":\"m1\"") != null);
+
+    const s_json = try idx.schemaJson();
+    defer a.free(s_json);
+    try std.testing.expect(std.mem.indexOf(u8, s_json, "\"algorithm\":\"muvera\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s_json, "\"on_disk\":true") != null);
+    try Index.checkPath(a, io, idx_path);
 }

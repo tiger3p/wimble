@@ -33,9 +33,9 @@ pub noinline fn transform(allocator: std.mem.Allocator, schema: *const schema_mo
                 // Exact count metadata of this validated, complete base domain.
                 frequency.* += list.count;
             } else {
-                for (0..list.count) |index| {
+                var it = list.docIterator();
+                while (try it.next()) |doc| {
                     try execution.check();
-                    const doc = list.doc(index);
                     if (seg.isDeleted(doc)) continue;
                     frequency.* += 1;
                 }
@@ -117,9 +117,9 @@ fn countPostings(seg: *segment_reader_mod.SegmentReader, field_id: u16, dimensio
 fn countPostingsWithWork(comptime local_work: bool, field: extra_mod.Reader.Field, dimensions: []const u32, frequencies: []u64, membership: vector_contract.Eligibility, work: if (local_work) *execution_mod.LocalWork else ?*execution_mod.Scope, execution: *vector_contract.Execution) !void {
     for (dimensions, frequencies) |dimension, *frequency| {
         const list = field.postingList(dimension);
-        for (0..list.count) |index| {
+        var it = list.docIterator();
+        while (try it.next()) |doc| {
             if (local_work) try execution.checkLocalWork(work) else try execution.checkInScope(work);
-            const doc = list.doc(index);
             if (!membership.contains(doc)) continue;
             frequency.* += 1;
         }

@@ -1034,8 +1034,8 @@ const MergeOutput = struct {
     fn writeVectors(self: *const MergeOutput) !void {
         // ---- vector columns: retain metric/dimensions and omit deleted rows ----
         const vectors_mod = column_mod;
-        var merged_vectors: ?directory.MappedFile = null;
-        defer if (merged_vectors) |*mapping| mapping.destroy();
+        var merged_vectors: ?directory.BlockReader = null;
+        defer if (merged_vectors) |*br| br.close();
         var vector_field_count: u16 = 0;
         for (self.schema.fields.items) |def| if (def.type == .vector and def.vector_kind == .dense) {
             vector_field_count += 1;
@@ -1051,9 +1051,9 @@ const MergeOutput = struct {
                 stream.startField(@intCast(fid_v), def.dimensions, def.metric, def.vector_datatype) catch |err| return vector_fs.resolveError(err);
                 for (self.inputs) |in| {
                     var source = in.source_dir;
-                    var map = try source.mapSegmentFile(in.meta.idSlice(), directory.ext_vector);
-                    defer map.destroy();
-                    const vr = try vectors_mod.Reader.init(map.bytes());
+                    var vec_br = try source.openBlockReader(in.meta.idSlice(), directory.ext_vector);
+                    defer vec_br.close();
+                    const vr = try vectors_mod.Reader.initSource(vec_br.byteSource());
                     const field = vr.field(@intCast(fid_v)) orelse return error.CorruptFile;
                     if (vr.num_docs != in.meta.num_docs or field.dimensions != def.dimensions or field.metric != def.metric or field.datatype != def.vector_datatype) return error.CorruptFile;
                     for (in.doc_map, 0..) |new, old| {
@@ -1065,8 +1065,8 @@ const MergeOutput = struct {
             stream.finish() catch |err| return vector_fs.resolveError(err);
             try vector_fs.finish();
             vector_finished = true;
-            merged_vectors = try self.dir.mapSegmentFile(self.id, directory.ext_vector);
-            try vector_index_mod.build(self.allocator, self.dir, self.id, try vectors_mod.Reader.initTrusted(merged_vectors.?.bytes()), self.schema);
+            merged_vectors = try self.dir.openBlockReader(self.id, directory.ext_vector);
+            try vector_index_mod.build(self.allocator, self.dir, self.id, try vectors_mod.Reader.initTrustedSource(merged_vectors.?.byteSource()), self.schema);
         }
         if (extra_mod.expected(self.schema)) {
             const extra = extra_mod;
@@ -1082,7 +1082,7 @@ const MergeOutput = struct {
             for (self.schema.fields.items, 0..) |def, fid| {
                 if (def.type != .vector or (def.vector_kind == .dense and def.vector_index.quantization == .none)) continue;
                 if (def.vector_kind == .dense) {
-                    const reader = try vectors_mod.Reader.init((merged_vectors orelse return error.CorruptFile).bytes());
+                    const reader = try vectors_mod.Reader.initSource((merged_vectors orelse return error.CorruptFile).byteSource());
                     const field = reader.field(@intCast(fid)) orelse return error.CorruptFile;
                     if (reader.num_docs != self.docs or field.dimensions != def.dimensions or field.metric != def.metric or field.datatype != def.vector_datatype) return error.CorruptFile;
                     stream.field(self.allocator, .{ .field = @intCast(fid), .kind = .dense, .dimensions = def.dimensions, .metric = def.metric, .datatype = def.vector_datatype, .quantization = def.vector_index.quantization, .rows = .{ .mapped_dense = .{ .reader = reader, .field = field } } }) catch |err| return fs.resolveError(err);
@@ -1095,9 +1095,9 @@ const MergeOutput = struct {
                 @memset(rows, null);
                 for (self.inputs) |in| {
                     var source = in.source_dir;
-                    var map = try source.mapSegmentFile(in.meta.idSlice(), "vextra");
-                    defer map.destroy();
-                    const vr = try extra.Reader.init(map.bytes());
+                    var extra_br = try source.openBlockReader(in.meta.idSlice(), "vextra");
+                    defer extra_br.close();
+                    const vr = try extra.Reader.initSource(extra_br.byteSource());
                     const vf = vr.field(@intCast(fid)) orelse return error.CorruptFile;
                     for (in.doc_map, 0..) |new, old| {
                         if (new == std.math.maxInt(u32)) continue;
@@ -1105,7 +1105,17 @@ const MergeOutput = struct {
                     }
                 }
                 // Rows must survive this field; serializer/graph buffers can be freed independently.
-                stream.field(self.allocator, .{ .field = @intCast(fid), .kind = def.vector_kind, .dimensions = def.dimensions, .metric = def.metric, .datatype = def.vector_datatype, .quantization = def.vector_index.quantization, .rows = .{ .inputs = rows }, .hnsw = if (def.vector_kind == .multi_dense and def.vector_index.algorithm == .hnsw) def.vector_index.hnsw else null }) catch |err| return fs.resolveError(err);
+                stream.field(self.allocator, .{
+                    .field = @intCast(fid),
+                    .kind = def.vector_kind,
+                    .dimensions = def.dimensions,
+                    .metric = def.metric,
+                    .datatype = def.vector_datatype,
+                    .quantization = def.vector_index.quantization,
+                    .rows = .{ .inputs = rows },
+                    .hnsw = if (def.vector_kind == .multi_dense and def.vector_index.algorithm == .hnsw) def.vector_index.hnsw else null,
+                    .muvera = if (def.vector_kind == .multi_dense and def.vector_index.algorithm == .muvera) .{ .muvera = def.vector_index.muvera, .hnsw = def.vector_index.hnsw } else null,
+                }) catch |err| return fs.resolveError(err);
             }
             stream.finish() catch |err| return fs.resolveError(err);
             try fs.finish();

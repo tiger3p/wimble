@@ -3,6 +3,7 @@
 const allocation_test_mod = @import("../testing/allocations.zig");
 const std = @import("std");
 const formats = @import("../storage/formats.zig");
+const io_codec = @import("../storage/io.zig");
 const vectors = @import("column.zig");
 const execution = @import("../runtime/execution.zig");
 const A = std.mem.Allocator;
@@ -148,11 +149,33 @@ pub fn writeBook(sink: *formats.Sink, book: []const f32) !void {
     }
 }
 pub fn validateBook(bytes: []const u8, dimensions: u16) !void {
-    if (bytes.len != bookBytes(dimensions)) return error.CorruptFile;
-    for (0..centroids * @as(usize, dimensions)) |i| {
-        if (i % centroids == 0) try execution.charge(centroids);
-        const v: f32 = @bitCast(formats.getU32(bytes, i * 4));
-        if (!std.math.isFinite(v)) return error.CorruptFile;
+    return validateBookSource(.fromSlice(bytes), dimensions);
+}
+pub fn validateBookSource(book: io_codec.ByteSource, dimensions: u16) !void {
+    if (book.len() != bookBytes(dimensions)) return error.CorruptFile;
+    switch (book) {
+        .slice => |bytes| {
+            for (0..centroids * @as(usize, dimensions)) |i| {
+                if (i % centroids == 0) try execution.charge(centroids);
+                const v: f32 = @bitCast(formats.getU32(bytes, i * 4));
+                if (!std.math.isFinite(v)) return error.CorruptFile;
+            }
+        },
+        .file => |pf| {
+            const total_floats = centroids * @as(usize, dimensions);
+            var buf: [4096]u8 = undefined;
+            var done: usize = 0;
+            while (done < total_floats) {
+                const batch: usize = @min(buf.len / 4, total_floats - done);
+                try pf.readExact(@as(u64, done) * 4, buf[0 .. batch * 4]);
+                for (0..batch) |j| {
+                    if ((done + j) % centroids == 0) try execution.charge(centroids);
+                    const v: f32 = @bitCast(formats.getU32(&buf, j * 4));
+                    if (!std.math.isFinite(v)) return error.CorruptFile;
+                }
+                done += batch;
+            }
+        },
     }
 }
 pub fn validateRow(row: []const u8, dimensions: u16) !void {
@@ -167,26 +190,63 @@ pub fn component(book: []const u8, dimensions: u16, code: u8, dimension: usize) 
 /// Layout validation belongs to the image reader. Query validation belongs to
 /// PreparedQuery. The lookup table is freed by its request owner.
 pub fn lookup(a: A, book: []const u8, query: []const f32, metric: vectors.Metric, squared_norm: f64) ![]f64 {
+    return lookupSource(a, .fromSlice(book), query, metric, squared_norm);
+}
+pub fn lookupSource(a: A, book: io_codec.ByteSource, query: []const f32, metric: vectors.Metric, squared_norm: f64) ![]f64 {
+    if (book.len() != bookBytes(query.len)) return error.CorruptFile;
     const table = try a.alloc(f64, groups(query.len) * centroids);
     errdefer a.free(table);
     const norm = if (metric == .cosine) @sqrt(squared_norm) else 1;
-    for (0..groups(query.len)) |group| {
-        const start = group * sub_dimensions;
-        const width = @min(sub_dimensions, query.len - start);
-        try execution.charge(centroids * width);
-        for (0..centroids) |c| {
-            var sum: f64 = 0;
-            for (0..width) |i| {
-                const q = @as(f64, query[start + i]) / norm;
-                const v: f64 = component(book, @intCast(query.len), @intCast(c), start + i);
-                sum += switch (metric) {
-                    .dot, .cosine => q * v,
-                    .l2 => -(q - v) * (q - v),
-                    .manhattan => -@abs(q - v),
-                };
+    switch (book) {
+        .slice => |bytes| {
+            for (0..groups(query.len)) |group| {
+                const start = group * sub_dimensions;
+                const width: usize = @min(sub_dimensions, query.len - start);
+                try execution.charge(centroids * width);
+                for (0..centroids) |c| {
+                    var sum: f64 = 0;
+                    for (0..width) |i| {
+                        const q = @as(f64, query[start + i]) / norm;
+                        const v: f64 = component(bytes, @intCast(query.len), @intCast(c), start + i);
+                        sum += switch (metric) {
+                            .dot, .cosine => q * v,
+                            .l2 => -(q - v) * (q - v),
+                            .manhattan => -@abs(q - v),
+                        };
+                    }
+                    table[group * centroids + c] = sum;
+                }
             }
-            table[group * centroids + c] = sum;
-        }
+        },
+        .file => |pf| {
+            const num_groups = groups(query.len);
+            for (0..num_groups) |group| {
+                const start = group * sub_dimensions;
+                const width: usize = @min(sub_dimensions, query.len - start);
+                try execution.charge(centroids * width);
+            }
+            var centroid_buf: [4096 * 4]u8 = undefined;
+            const row_len = query.len * 4;
+            if (row_len > centroid_buf.len) return error.CorruptFile;
+            for (0..centroids) |c| {
+                try pf.readExact(@as(u64, c * row_len), centroid_buf[0..row_len]);
+                for (0..num_groups) |group| {
+                    const start = group * sub_dimensions;
+                    const width: usize = @min(sub_dimensions, query.len - start);
+                    var sum: f64 = 0;
+                    for (0..width) |i| {
+                        const q = @as(f64, query[start + i]) / norm;
+                        const v: f64 = @as(f32, @bitCast(formats.getU32(&centroid_buf, (start + i) * 4)));
+                        sum += switch (metric) {
+                            .dot, .cosine => q * v,
+                            .l2 => -(q - v) * (q - v),
+                            .manhattan => -@abs(q - v),
+                        };
+                    }
+                    table[group * centroids + c] = sum;
+                }
+            }
+        },
     }
     return table;
 }

@@ -933,7 +933,17 @@ pub const IndexWriter = struct {
                     .{ .dense = .{ .values = self.vector_values[extra_fid].items, .present = self.vector_present[extra_fid].items } }
                 else
                     .{ .inputs = self.vector_inputs[extra_fid].items };
-                try columns.append(self.gpa, .{ .field = @intCast(extra_fid), .kind = def.vector_kind, .dimensions = def.dimensions, .metric = def.metric, .datatype = def.vector_datatype, .quantization = def.vector_index.quantization, .rows = rows, .hnsw = if (def.vector_kind == .multi_dense and def.vector_index.algorithm == .hnsw) def.vector_index.hnsw else null });
+                try columns.append(self.gpa, .{
+                    .field = @intCast(extra_fid),
+                    .kind = def.vector_kind,
+                    .dimensions = def.dimensions,
+                    .metric = def.metric,
+                    .datatype = def.vector_datatype,
+                    .quantization = def.vector_index.quantization,
+                    .rows = rows,
+                    .hnsw = if (def.vector_kind == .multi_dense and def.vector_index.algorithm == .hnsw) def.vector_index.hnsw else null,
+                    .muvera = if (def.vector_kind == .multi_dense and def.vector_index.algorithm == .muvera) .{ .muvera = def.vector_index.muvera, .hnsw = def.vector_index.hnsw } else null,
+                });
             }
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.gpa);

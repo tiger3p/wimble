@@ -2,6 +2,17 @@
 
 All notable changes to Wimble are documented in this file.
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Zero-`mmap` vector paging (`.vector`, `.hnsw`, `.vextra`) and opt-in `vector_index.on_disk`**: Evolved `vectors.Reader`, `hnsw.Reader`, `extra.Reader`, `sparse.Cursor`, `SegmentReader`, `merge_engine`, and `integrity` to stream over `ByteSource`/`BlockReader`. When `Directory.paged_blocks = true` is enabled, every segment file in Wimble—including dense vectors, HNSW graphs, quantized codes (`scalar8`, `binary`, `product8`, `rotated4`), sparse WAND/IDF postings, and `multi_dense` rows—runs with `0` bytes of `mmap` across indexing, search, merge, and integrity checks. Plaintext disk directories retain zero-copy `mmap` by default and can opt into `vector_index.on_disk = true` to keep original vectors unmapped while keeping compact quantized codes and graphs mapped.
+- **MUVERA multi-vector indexing (`vector_index.algorithm = .muvera`, `src/core/vector/muvera.zig`)**: Training-free, language-agnostic, deterministic Fixed Dimensional Encoding (SimHash Gaussian partitioning + document bucket centroids with permutation-invariant nearest-Hamming empty-bucket fill + query bucket sums + SIMD AMS Rademacher projection) stored in `.vextra` alongside optional FDE quantization and parallel L0 SIMD HNSW, followed by exact SIMD MaxSim rescoring (`PreparedMultiScorer`) over original token rows. Supports single-query, filtered, compound `ScoringQuery`, and generalized `IndexReader.hybridInput*` (BM25 + dense / sparse / `multi_dense` RRF).
+- **Single-pass chunked multi-vector rescoring for paged/`.file` backings (`PreparedRows.sumMaxRangeWide`)**: Reads each candidate document's token chunk once per rescore and updates all query-row maxima in one pass, avoiding `Q`-fold redundant `pread`/decryption syscalls while preserving bit-identical `f64` summation order.
+- **Zero-copy 2-D multi-vector C ABI v1 & Python `cp311-abi3` / CLI / MCP support**: Added `WIMBLE_VAL_MULTI_DENSE_F32`, `wimble_multi_vector_search`, `wimble_hybrid_multi_f32`, `wimble_hybrid_sparse_f32`, and stored `multi_dense` decoding in `include/wimble.h` and `src/c_api/root.zig`; zero-copy 2-D `(rows, dim)` C-contiguous `float32` PEP 3118 buffer support (`numpy.ndarray`, `memoryview`, `array('f')`) and `multi_knn` in `bindings/python/`; and `multi_dense`/`muvera`/`on_disk` support across `src/embedded/`, `wimble` CLI, and `wimble-mcp`.
+
+### Fixed
+- **`integrity.checkStructure` binary quantization verification for `multi_dense`**: Extended sign-bit integrity verification to cover both per-token `multi_dense` and MUVERA FDE `.binary` quantized rows without dereferencing dense-only handles.
+
 ## [0.2.2] - 2026-12-30
 
 ### Added

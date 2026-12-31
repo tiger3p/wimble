@@ -324,12 +324,16 @@ pub const Schema = struct {
         if (def.sparse_modifier != .none and (def.type != .vector or def.vector_kind != .sparse)) return error.InvalidSparseModifier;
         if (def.type == .vector) {
             if (def.vector_kind == .sparse) {
-                if (def.dimensions != 0 or def.metric != .dot or def.vector_index.quantization != .none) return error.InvalidVector;
+                if (def.dimensions != 0 or def.metric != .dot or def.vector_index.quantization != .none or def.vector_index.algorithm == .muvera) return error.InvalidVector;
                 def.vector_index.algorithm = .flat;
             } else {
                 if (def.dimensions == 0 or def.dimensions > 4096) return error.InvalidDimensions;
+                if (def.vector_index.algorithm == .muvera) {
+                    if (def.vector_kind != .multi_dense) return error.InvalidVector;
+                    if (def.metric != .dot and def.metric != .cosine) return error.InvalidVector;
+                }
             }
-        } else if (def.vector_kind != .dense or def.vector_index.quantization != .none or def.vector_datatype != .float32) return error.NotVector;
+        } else if (def.vector_kind != .dense or def.vector_index.quantization != .none or def.vector_datatype != .float32 or def.vector_index.algorithm == .muvera or def.vector_index.on_disk) return error.NotVector;
 
         if (self.fields.items.len >= std.math.maxInt(u16)) return error.TooManyFields;
         if (def.query_analyzer) |name| {

@@ -69,14 +69,15 @@ async function main() {
           { name: "id", type: "string", indexed: true, stored: true, fast: true },
           { name: "title", type: "text", stored: true },
           { name: "embedding", type: "vector", dimensions: 3, metric: "cosine", algorithm: "hnsw" },
+          { name: "colbert", type: "vector", vector_kind: "multi_dense", dimensions: 3, metric: "cosine", algorithm: "muvera", on_disk: true },
         ],
       },
     });
 
     const added = await call("add_documents", {
       documents: [
-        { id: "a", title: "Zig embedded search", embedding: [0.95, 0.05, 0.0] },
-        { id: "b", title: "Vector HNSW nearest neighbor", embedding: [0.1, 0.95, 0.0] },
+        { id: "a", title: "Zig embedded search", embedding: [0.95, 0.05, 0.0], colbert: [[0.95, 0.05, 0.0], [0.85, 0.15, 0.1]] },
+        { id: "b", title: "Vector HNSW nearest neighbor", embedding: [0.1, 0.95, 0.0], colbert: [[0.05, 0.95, 0.0], [0.1, 0.85, 0.25]] },
       ],
     });
     assert.equal(added.added, 2);
@@ -90,6 +91,12 @@ async function main() {
 
     const hyb = await call("hybrid", { query: "search", field: "embedding", values: [0.95, 0.05, 0.0], limit: 2 });
     assert.equal(hyb.hits[0].fields.id, "a");
+
+    const mvKnn = await call("knn", { field: "colbert", values: [[0.05, 0.98, 0.0], [0.1, 0.88, 0.2]], mode: "ann", limit: 1 });
+    assert.equal(mvKnn.hits[0].fields.id, "b");
+
+    const mvHyb = await call("hybrid", { query: "zig", field: "colbert", values: [[0.95, 0.05, 0.0], [0.85, 0.15, 0.1]], mode: "ann", limit: 2 });
+    assert.equal(mvHyb.hits[0].fields.id, "a");
 
     const del = await call("delete_documents", { field: "id", term: "b" });
     assert.equal(del.deleted, 1);

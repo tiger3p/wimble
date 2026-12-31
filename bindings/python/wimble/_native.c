@@ -436,6 +436,209 @@ static int extract_f32_vector(
     return 0;
 }
 
+/* Extract a 2-D float32 multi-vector matrix (rows, dim):
+ *  - Zero-copy for 2-D C-contiguous float32 PEP 3118 buffers (NumPy ndarray, 2D memoryview).
+ *  - Zero-copy for 1-D C-contiguous float32 buffers of length `rows * expected_dim` (array('f')).
+ *  - Zero-copy for `(rows, flat_f32_buffer)` 2-tuples.
+ *  - C-loop fallback into FloatBuf for nested 2-D sequences `[[...], ...]` or float64 arrays. */
+static int extract_multi_f32_matrix(
+    PyObject *obj,
+    uint16_t expected_dim,
+    PyBufList *bufs,
+    FloatBuf *fbuf,
+    const float **out_direct_ptr,
+    size_t *out_fbuf_off,
+    size_t *out_rows,
+    size_t *out_dim
+) {
+    *out_direct_ptr = NULL;
+    *out_fbuf_off = SIZE_MAX;
+    *out_rows = 0;
+    *out_dim = 0;
+
+    if (PyTuple_Check(obj) && PyTuple_Size(obj) == 2 &&
+        PyLong_Check(PyTuple_GetItem(obj, 0)) && !PyBool_Check(PyTuple_GetItem(obj, 0))) {
+        unsigned long long r = PyLong_AsUnsignedLongLong(PyTuple_GetItem(obj, 0));
+        if (r == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+        if (r == 0 || r > UINT32_MAX) {
+            PyErr_SetString(PyExc_ValueError, "multi-vector row count must be in 1..UINT32_MAX");
+            return -1;
+        }
+        size_t flat_len = 0;
+        if (extract_f32_vector(PyTuple_GetItem(obj, 1), bufs, fbuf, out_direct_ptr, out_fbuf_off, &flat_len) < 0) {
+            return -1;
+        }
+        if (flat_len == 0 || flat_len % (size_t)r != 0) {
+            PyErr_SetString(PyExc_ValueError, "multi-vector flat buffer length is not divisible by rows");
+            return -1;
+        }
+        size_t d = flat_len / (size_t)r;
+        if (expected_dim != 0 && d != (size_t)expected_dim) {
+            PyErr_SetString(PyExc_ValueError, "multi-vector dimension does not match field dimensions");
+            return -1;
+        }
+        *out_rows = (size_t)r;
+        *out_dim = d;
+        return 0;
+    }
+
+    if (!PyUnicode_Check(obj) && !PyBytes_Check(obj)) {
+        Py_buffer view;
+        if (PyObject_GetBuffer(obj, &view, PyBUF_FORMAT | PyBUF_ND | PyBUF_C_CONTIGUOUS) == 0) {
+            int is_f32 = (view.itemsize == (Py_ssize_t)sizeof(float) &&
+                          view.format != NULL &&
+                          (strcmp(view.format, "f") == 0 || strcmp(view.format, "=f") == 0 || strcmp(view.format, "@f") == 0));
+            if (view.ndim == 2 && is_f32 && view.shape != NULL) {
+                Py_ssize_t r = view.shape[0];
+                Py_ssize_t d = view.shape[1];
+                if (r <= 0 || d <= 0 || (unsigned long long)r > UINT32_MAX) {
+                    PyBuffer_Release(&view);
+                    PyErr_SetString(PyExc_ValueError, "2-D multi-vector buffer must have positive (rows, dim)");
+                    return -1;
+                }
+                if (expected_dim != 0 && (size_t)d != (size_t)expected_dim) {
+                    PyBuffer_Release(&view);
+                    PyErr_SetString(PyExc_ValueError, "2-D multi-vector buffer dim does not match field dimensions");
+                    return -1;
+                }
+                if (pybuflist_push(bufs, &view) < 0) {
+                    PyBuffer_Release(&view);
+                    return -1;
+                }
+                *out_direct_ptr = (const float *)view.buf;
+                *out_rows = (size_t)r;
+                *out_dim = (size_t)d;
+                return 0;
+            }
+            if (view.ndim == 1 && is_f32 && expected_dim > 0) {
+                size_t total = (size_t)(view.len / (Py_ssize_t)sizeof(float));
+                if (total == 0 || total % (size_t)expected_dim != 0 || (total / (size_t)expected_dim) > UINT32_MAX) {
+                    PyBuffer_Release(&view);
+                    PyErr_SetString(PyExc_ValueError, "1-D multi-vector buffer length must be a positive multiple of field dimensions");
+                    return -1;
+                }
+                if (pybuflist_push(bufs, &view) < 0) {
+                    PyBuffer_Release(&view);
+                    return -1;
+                }
+                *out_direct_ptr = (const float *)view.buf;
+                *out_rows = total / (size_t)expected_dim;
+                *out_dim = (size_t)expected_dim;
+                return 0;
+            }
+            if (view.ndim != 2 && view.ndim != 1) {
+                PyBuffer_Release(&view);
+                PyErr_SetString(PyExc_ValueError, "expected 2-D (rows, dim) or 1-D flat multi-vector buffer");
+                return -1;
+            }
+            PyBuffer_Release(&view);
+        } else {
+            PyErr_Clear();
+        }
+    }
+
+    PyObject *rows_seq = NULL;
+    int is_list = PyList_Check(obj);
+    int is_tuple = !is_list && PyTuple_Check(obj);
+    if (!is_list && !is_tuple) {
+        rows_seq = PySequence_Tuple(obj);
+        if (!rows_seq) return -1;
+        is_tuple = 1;
+    } else {
+        rows_seq = obj;
+    }
+
+    Py_ssize_t nrows = is_list ? PyList_Size(rows_seq) : PyTuple_Size(rows_seq);
+    if (nrows <= 0 || (unsigned long long)nrows > UINT32_MAX) {
+        if (rows_seq != obj) Py_DECREF(rows_seq);
+        PyErr_SetString(PyExc_ValueError, "multi-vector must contain at least 1 row");
+        return -1;
+    }
+
+    size_t dim = expected_dim;
+    size_t start_off = fbuf->len;
+
+    for (Py_ssize_t r = 0; r < nrows; r++) {
+        PyObject *row_obj = is_list ? PyList_GetItem(rows_seq, r) : PyTuple_GetItem(rows_seq, r);
+        PyObject *rseq = NULL;
+        int r_is_list = PyList_Check(row_obj);
+        int r_is_tuple = !r_is_list && PyTuple_Check(row_obj);
+        if (!r_is_list && !r_is_tuple) {
+            rseq = PySequence_Tuple(row_obj);
+            if (!rseq) {
+                if (rows_seq != obj) Py_DECREF(rows_seq);
+                return -1;
+            }
+            r_is_tuple = 1;
+        } else {
+            rseq = row_obj;
+        }
+
+        Py_ssize_t rlen = r_is_list ? PyList_Size(rseq) : PyTuple_Size(rseq);
+        if (rlen <= 0) {
+            if (rseq != row_obj) Py_DECREF(rseq);
+            if (rows_seq != obj) Py_DECREF(rows_seq);
+            PyErr_SetString(PyExc_ValueError, "multi-vector row must be non-empty");
+            return -1;
+        }
+        if (dim == 0) {
+            dim = (size_t)rlen;
+            size_t total = 0;
+            if ((size_t)nrows > SIZE_MAX / dim) {
+                if (rseq != row_obj) Py_DECREF(rseq);
+                if (rows_seq != obj) Py_DECREF(rows_seq);
+                PyErr_NoMemory();
+                return -1;
+            }
+            total = (size_t)nrows * dim;
+            if (floatbuf_reserve(fbuf, total, &start_off) < 0) {
+                if (rseq != row_obj) Py_DECREF(rseq);
+                if (rows_seq != obj) Py_DECREF(rows_seq);
+                return -1;
+            }
+        } else {
+            if ((size_t)rlen != dim) {
+                if (rseq != row_obj) Py_DECREF(rseq);
+                if (rows_seq != obj) Py_DECREF(rows_seq);
+                PyErr_SetString(PyExc_ValueError, "multi-vector row length does not match field dimensions");
+                return -1;
+            }
+            if (r == 0) {
+                if ((size_t)nrows > SIZE_MAX / dim) {
+                    if (rseq != row_obj) Py_DECREF(rseq);
+                    if (rows_seq != obj) Py_DECREF(rows_seq);
+                    PyErr_NoMemory();
+                    return -1;
+                }
+                if (floatbuf_reserve(fbuf, (size_t)nrows * dim, &start_off) < 0) {
+                    if (rseq != row_obj) Py_DECREF(rseq);
+                    if (rows_seq != obj) Py_DECREF(rows_seq);
+                    return -1;
+                }
+            }
+        }
+
+        float *dst = fbuf->items + start_off + ((size_t)r * dim);
+        for (Py_ssize_t d = 0; d < rlen; d++) {
+            PyObject *item = r_is_list ? PyList_GetItem(rseq, d) : PyTuple_GetItem(rseq, d);
+            double v = PyFloat_AsDouble(item);
+            if (v == -1.0 && PyErr_Occurred()) {
+                if (rseq != row_obj) Py_DECREF(rseq);
+                if (rows_seq != obj) Py_DECREF(rows_seq);
+                return -1;
+            }
+            dst[d] = (float)v;
+        }
+        if (rseq != row_obj) Py_DECREF(rseq);
+    }
+
+    if (rows_seq != obj) Py_DECREF(rows_seq);
+    *out_fbuf_off = start_off;
+    *out_rows = (size_t)nrows;
+    *out_dim = dim;
+    return 0;
+}
+
 /* Extract a 1-D uint32 index vector: zero-copy if C-contiguous uint32 buffer, else copy into U32Buf. */
 static int extract_u32_vector(
     PyObject *obj,
@@ -647,6 +850,16 @@ static int encode_scalar_field(IngestBatch *b, const CachedField *cf, PyObject *
                 rec.u32_off = u_off;
                 rec.f32_off = f_off;
                 return ingest_batch_push_field(b, &rec);
+            } else if (cf->vector_kind == WIMBLE_VEC_MULTI_DENSE) {
+                const float *f_direct = NULL;
+                size_t f_off = SIZE_MAX, rows = 0, dim = 0;
+                if (extract_multi_f32_matrix(val, cf->dimensions, &b->bufs, &b->f32s, &f_direct, &f_off, &rows, &dim) < 0) return -1;
+                rec.inp.kind = WIMBLE_VAL_MULTI_DENSE_F32;
+                rec.inp.f32_ptr = f_direct;
+                rec.inp.vec_len = rows * dim;
+                rec.inp.u64_val = (uint64_t)rows;
+                rec.f32_off = f_off;
+                return ingest_batch_push_field(b, &rec);
             } else {
                 const float *f_direct = NULL;
                 size_t f_off = SIZE_MAX, f_len = 0;
@@ -813,6 +1026,31 @@ static PyObject *decode_stored_value(const WimbleStoredField *sf) {
             Py_DECREF(idx_list);
             Py_DECREF(val_list);
             return d;
+        }
+        case WIMBLE_VAL_MULTI_DENSE_F32: {
+            size_t rows = (size_t)sf->u64_val;
+            size_t dim = (rows > 0) ? (sf->vec_len / rows) : 0;
+            PyObject *outer = PyList_New((Py_ssize_t)rows);
+            if (!outer) return NULL;
+            for (size_t r = 0; r < rows; r++) {
+                PyObject *row_lst = PyList_New((Py_ssize_t)dim);
+                if (!row_lst) {
+                    Py_DECREF(outer);
+                    return NULL;
+                }
+                const float *base = sf->f32_ptr + (r * dim);
+                for (size_t d = 0; d < dim; d++) {
+                    PyObject *fv = PyFloat_FromDouble((double)base[d]);
+                    if (!fv) {
+                        Py_DECREF(row_lst);
+                        Py_DECREF(outer);
+                        return NULL;
+                    }
+                    PyList_SetItem(row_lst, (Py_ssize_t)d, fv);
+                }
+                PyList_SetItem(outer, (Py_ssize_t)r, row_lst);
+            }
+            return outer;
         }
         default:
             Py_RETURN_NONE;
@@ -1841,21 +2079,68 @@ static PyObject *NativeReader_knn(NativeReaderObject *self, PyObject *args, PyOb
 
     uint16_t fid = 0;
     if (reader_resolve_field(self, field_arg, &fid) < 0) return NULL;
+    const CachedField *cf = &self->cache.fields[fid];
 
     PyBufList bufs = {0};
+    U32Buf ubuf = {0};
     FloatBuf fbuf = {0};
-    const float *direct = NULL;
-    size_t off = SIZE_MAX, dim = 0;
-    if (extract_f32_vector(vec_arg, &bufs, &fbuf, &direct, &off, &dim) < 0) {
-        pybuflist_release_all(&bufs);
-        free(fbuf.items);
-        return NULL;
+    const float *vec_ptr = NULL;
+    const uint32_t *idx_ptr = NULL;
+    size_t rows = 0, dim = 0;
+
+    if (cf->vector_kind == WIMBLE_VEC_MULTI_DENSE) {
+        const float *direct = NULL;
+        size_t off = SIZE_MAX;
+        if (extract_multi_f32_matrix(vec_arg, cf->dimensions, &bufs, &fbuf, &direct, &off, &rows, &dim) < 0) {
+            pybuflist_release_all(&bufs);
+            free(fbuf.items);
+            return NULL;
+        }
+        vec_ptr = direct ? direct : (off != SIZE_MAX ? fbuf.items + off : NULL);
+    } else if (cf->vector_kind == WIMBLE_VEC_SPARSE) {
+        PyObject *idx_obj = NULL, *val_obj = NULL;
+        if (PyDict_Check(vec_arg)) {
+            idx_obj = PyDict_GetItemString(vec_arg, "indices");
+            val_obj = PyDict_GetItemString(vec_arg, "values");
+        } else if (PyTuple_Check(vec_arg) && PyTuple_Size(vec_arg) == 2) {
+            idx_obj = PyTuple_GetItem(vec_arg, 0);
+            val_obj = PyTuple_GetItem(vec_arg, 1);
+        }
+        if (!idx_obj || !val_obj) {
+            PyErr_SetString(PyExc_TypeError, "sparse vector must be {'indices': ..., 'values': ...} or (indices, values)");
+            return NULL;
+        }
+        const uint32_t *u_direct = NULL;
+        size_t u_off = SIZE_MAX, u_len = 0;
+        const float *f_direct = NULL;
+        size_t f_off = SIZE_MAX, f_len = 0;
+        if (extract_u32_vector(idx_obj, &bufs, &ubuf, &u_direct, &u_off, &u_len) < 0 ||
+            extract_f32_vector(val_obj, &bufs, &fbuf, &f_direct, &f_off, &f_len) < 0 ||
+            u_len != f_len) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "sparse indices and values length mismatch");
+            pybuflist_release_all(&bufs);
+            free(ubuf.items);
+            free(fbuf.items);
+            return NULL;
+        }
+        idx_ptr = u_direct ? u_direct : (u_off != SIZE_MAX ? ubuf.items + u_off : NULL);
+        vec_ptr = f_direct ? f_direct : (f_off != SIZE_MAX ? fbuf.items + f_off : NULL);
+        dim = u_len;
+    } else {
+        const float *direct = NULL;
+        size_t off = SIZE_MAX;
+        if (extract_f32_vector(vec_arg, &bufs, &fbuf, &direct, &off, &dim) < 0) {
+            pybuflist_release_all(&bufs);
+            free(fbuf.items);
+            return NULL;
+        }
+        vec_ptr = direct ? direct : (off != SIZE_MAX ? fbuf.items + off : NULL);
     }
-    const float *vec_ptr = direct ? direct : (off != SIZE_MAX ? fbuf.items + off : NULL);
 
     WimbleWorkspace *ws = reader_acquire_ws(self);
     if (!ws) {
         pybuflist_release_all(&bufs);
+        free(ubuf.items);
         free(fbuf.items);
         return NULL;
     }
@@ -1865,10 +2150,17 @@ static PyObject *NativeReader_knn(NativeReaderObject *self, PyObject *args, PyOb
     int32_t st;
     self->in_flight++;
     Py_BEGIN_ALLOW_THREADS
-    st = wimble_knn_f32(self->reader, ws, fid, vec_ptr, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, &hits, &count);
+    if (cf->vector_kind == WIMBLE_VEC_MULTI_DENSE) {
+        st = wimble_multi_vector_search(self->reader, ws, fid, vec_ptr, rows, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, &hits, &count);
+    } else if (cf->vector_kind == WIMBLE_VEC_SPARSE) {
+        st = wimble_sparse_search(self->reader, ws, fid, idx_ptr, vec_ptr, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, &hits, &count);
+    } else {
+        st = wimble_knn_f32(self->reader, ws, fid, vec_ptr, dim, f, (size_t)f_len, (uint32_t)limit, (uint8_t)mode, &hits, &count);
+    }
     Py_END_ALLOW_THREADS
 
     pybuflist_release_all(&bufs);
+    free(ubuf.items);
     free(fbuf.items);
 
     if (st != WIMBLE_OK) {
@@ -1986,21 +2278,68 @@ static PyObject *NativeReader_hybrid(NativeReaderObject *self, PyObject *args, P
 
     uint16_t fid = 0;
     if (reader_resolve_field(self, field_arg, &fid) < 0) return NULL;
+    const CachedField *cf = &self->cache.fields[fid];
 
     PyBufList bufs = {0};
+    U32Buf ubuf = {0};
     FloatBuf fbuf = {0};
-    const float *direct = NULL;
-    size_t off = SIZE_MAX, dim = 0;
-    if (extract_f32_vector(vec_arg, &bufs, &fbuf, &direct, &off, &dim) < 0) {
-        pybuflist_release_all(&bufs);
-        free(fbuf.items);
-        return NULL;
+    const float *vec_ptr = NULL;
+    const uint32_t *idx_ptr = NULL;
+    size_t rows = 0, dim = 0;
+
+    if (cf->vector_kind == WIMBLE_VEC_MULTI_DENSE) {
+        const float *direct = NULL;
+        size_t off = SIZE_MAX;
+        if (extract_multi_f32_matrix(vec_arg, cf->dimensions, &bufs, &fbuf, &direct, &off, &rows, &dim) < 0) {
+            pybuflist_release_all(&bufs);
+            free(fbuf.items);
+            return NULL;
+        }
+        vec_ptr = direct ? direct : (off != SIZE_MAX ? fbuf.items + off : NULL);
+    } else if (cf->vector_kind == WIMBLE_VEC_SPARSE) {
+        PyObject *idx_obj = NULL, *val_obj = NULL;
+        if (PyDict_Check(vec_arg)) {
+            idx_obj = PyDict_GetItemString(vec_arg, "indices");
+            val_obj = PyDict_GetItemString(vec_arg, "values");
+        } else if (PyTuple_Check(vec_arg) && PyTuple_Size(vec_arg) == 2) {
+            idx_obj = PyTuple_GetItem(vec_arg, 0);
+            val_obj = PyTuple_GetItem(vec_arg, 1);
+        }
+        if (!idx_obj || !val_obj) {
+            PyErr_SetString(PyExc_TypeError, "sparse vector must be {'indices': ..., 'values': ...} or (indices, values)");
+            return NULL;
+        }
+        const uint32_t *u_direct = NULL;
+        size_t u_off = SIZE_MAX, u_len = 0;
+        const float *f_direct = NULL;
+        size_t f_off = SIZE_MAX, f_len_v = 0;
+        if (extract_u32_vector(idx_obj, &bufs, &ubuf, &u_direct, &u_off, &u_len) < 0 ||
+            extract_f32_vector(val_obj, &bufs, &fbuf, &f_direct, &f_off, &f_len_v) < 0 ||
+            u_len != f_len_v) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "sparse indices and values length mismatch");
+            pybuflist_release_all(&bufs);
+            free(ubuf.items);
+            free(fbuf.items);
+            return NULL;
+        }
+        idx_ptr = u_direct ? u_direct : (u_off != SIZE_MAX ? ubuf.items + u_off : NULL);
+        vec_ptr = f_direct ? f_direct : (f_off != SIZE_MAX ? fbuf.items + f_off : NULL);
+        dim = u_len;
+    } else {
+        const float *direct = NULL;
+        size_t off = SIZE_MAX;
+        if (extract_f32_vector(vec_arg, &bufs, &fbuf, &direct, &off, &dim) < 0) {
+            pybuflist_release_all(&bufs);
+            free(fbuf.items);
+            return NULL;
+        }
+        vec_ptr = direct ? direct : (off != SIZE_MAX ? fbuf.items + off : NULL);
     }
-    const float *vec_ptr = direct ? direct : (off != SIZE_MAX ? fbuf.items + off : NULL);
 
     WimbleWorkspace *ws = reader_acquire_ws(self);
     if (!ws) {
         pybuflist_release_all(&bufs);
+        free(ubuf.items);
         free(fbuf.items);
         return NULL;
     }
@@ -2010,14 +2349,29 @@ static PyObject *NativeReader_hybrid(NativeReaderObject *self, PyObject *args, P
     int32_t st;
     self->in_flight++;
     Py_BEGIN_ALLOW_THREADS
-    st = wimble_hybrid_f32(
-        self->reader, ws, q, (size_t)q_len, fid, vec_ptr, dim,
-        f, (size_t)f_len, (uint32_t)limit, rrf_k, lex_w, vec_w, (uint8_t)mode,
-        &hits, &count
-    );
+    if (cf->vector_kind == WIMBLE_VEC_MULTI_DENSE) {
+        st = wimble_hybrid_multi_f32(
+            self->reader, ws, q, (size_t)q_len, fid, vec_ptr, rows, dim,
+            f, (size_t)f_len, (uint32_t)limit, rrf_k, lex_w, vec_w, (uint8_t)mode,
+            &hits, &count
+        );
+    } else if (cf->vector_kind == WIMBLE_VEC_SPARSE) {
+        st = wimble_hybrid_sparse_f32(
+            self->reader, ws, q, (size_t)q_len, fid, idx_ptr, vec_ptr, dim,
+            f, (size_t)f_len, (uint32_t)limit, rrf_k, lex_w, vec_w, (uint8_t)mode,
+            &hits, &count
+        );
+    } else {
+        st = wimble_hybrid_f32(
+            self->reader, ws, q, (size_t)q_len, fid, vec_ptr, dim,
+            f, (size_t)f_len, (uint32_t)limit, rrf_k, lex_w, vec_w, (uint8_t)mode,
+            &hits, &count
+        );
+    }
     Py_END_ALLOW_THREADS
 
     pybuflist_release_all(&bufs);
+    free(ubuf.items);
     free(fbuf.items);
 
     if (st != WIMBLE_OK) {
@@ -2258,9 +2612,10 @@ static PyMethodDef NativeReader_methods[] = {
     {"search_sorted", (PyCFunction)(void (*)(void))NativeReader_search_sorted, METH_VARARGS | METH_KEYWORDS, "Run sorted search."},
     {"count", (PyCFunction)(void (*)(void))NativeReader_count, METH_VARARGS | METH_KEYWORDS, "Count matching documents."},
     {"count_prepared", (PyCFunction)NativeReader_count_prepared, METH_VARARGS, "Count matching documents for a prepared query."},
-    {"knn", (PyCFunction)(void (*)(void))NativeReader_knn, METH_VARARGS | METH_KEYWORDS, "Run dense float32 KNN vector search."},
+    {"knn", (PyCFunction)(void (*)(void))NativeReader_knn, METH_VARARGS | METH_KEYWORDS, "Run dense, sparse, or multi-vector (MUVERA) nearest-neighbor search."},
+    {"multi_knn", (PyCFunction)(void (*)(void))NativeReader_knn, METH_VARARGS | METH_KEYWORDS, "Run multi-vector (ColBERT/MUVERA) nearest-neighbor search."},
     {"sparse_search", (PyCFunction)(void (*)(void))NativeReader_sparse_search, METH_VARARGS | METH_KEYWORDS, "Run sparse vector search."},
-    {"hybrid", (PyCFunction)(void (*)(void))NativeReader_hybrid, METH_VARARGS | METH_KEYWORDS, "Run BM25 + dense vector RRF hybrid search."},
+    {"hybrid", (PyCFunction)(void (*)(void))NativeReader_hybrid, METH_VARARGS | METH_KEYWORDS, "Run BM25 + vector (dense, sparse, or multi-vector MUVERA) RRF hybrid search."},
     {"doc", (PyCFunction)NativeReader_doc, METH_VARARGS, "Fetch stored fields for (segment, doc_id)."},
     {"agg_terms", (PyCFunction)(void (*)(void))NativeReader_agg_terms, METH_VARARGS | METH_KEYWORDS, "Run exact terms aggregation."},
     {"agg_stats", (PyCFunction)(void (*)(void))NativeReader_agg_stats, METH_VARARGS | METH_KEYWORDS, "Run exact numeric stats aggregation."},

@@ -1,6 +1,6 @@
 .{
     .name = .wimble,
-    .version = "0.2.2",
+    .version = "0.3.0",
     .fingerprint = 0x4548080a6b633212,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

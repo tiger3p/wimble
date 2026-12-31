@@ -30,8 +30,8 @@ Or if installed via Homebrew / `install.sh` (which installs `wimble-mcp` on `PAT
 - `init_index`: Create an embedded index directory with a custom or default schema
 - `add_documents`: Index JSON documents and commit
 - `search`: BM25 full-text search with optional filters, sorting, and aggregations (`terms`, `stats`)
-- `knn`: Dense HNSW/flat or sparse vector nearest-neighbor search
-- `hybrid`: BM25 + dense vector RRF hybrid search
+- `knn`: Dense HNSW/flat, sparse, or multi-vector (MUVERA) nearest-neighbor search
+- `hybrid`: BM25 + vector (dense, sparse, or multi-vector MUVERA) RRF hybrid search
 - `delete_documents`: Delete by field/term or query and commit
 - `optimize_index`: Merge segments and reclaim deleted documents
 - `index_stats`: Document/segment counts and persisted schema

@@ -20,9 +20,9 @@ const usage =
     \\  search <dir> --json <file|json|->
     \\      Run full-text, filtered, sorted, or aggregated search and print JSON.
     \\  knn <dir> --field <vec_field> --vector "[0.9,0.1,...]" [--limit N] [--filter EXPR] [--mode exact|automatic|ann]
-    \\      Run dense HNSW / flat vector nearest-neighbor search.
+    \\      Run dense HNSW/flat or multi-vector MUVERA ("[[...],[...]]") nearest-neighbor search.
     \\  hybrid <dir> <query> --field <vec_field> --vector "[0.9,0.1,...]" [--limit N] [--rrf-k 60] [--filter EXPR]
-    \\      Run BM25 + dense vector RRF hybrid search.
+    \\      Run BM25 + vector (dense or multi-vector MUVERA) RRF hybrid search.
     \\  delete <dir> (--field <name> --term <value> | --query <expr>)
     \\      Delete matching documents and commit.
     \\  optimize <dir>

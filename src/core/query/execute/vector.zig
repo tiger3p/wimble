@@ -14,6 +14,7 @@ const extra_mod = @import("../../vector/extra.zig");
 const sparse_mod = @import("../../vector/sparse.zig");
 const sparse_idf_mod = @import("sparse_idf.zig");
 const hnsw_mod = @import("../../vector/hnsw.zig");
+const muvera_mod = @import("../../vector/muvera.zig");
 const stream_mod = @import("stream.zig");
 const presence_mod = @import("../../values/presence.zig");
 const payload_index_mod = @import("../../index/read/payload_index.zig");
@@ -257,6 +258,134 @@ const MultiDenseSearchPlan = union(enum) { exact, ann: hnsw_mod.Reader };
 const CandidateOutcome = enum { complete, exact_fallback };
 const ExactScoring = enum { nearest, scoring_query };
 
+const MuveraPreparedReference = struct {
+    values: []f32,
+    squared_norm: f64,
+    rows: u32,
+};
+
+const MuveraQueryState = struct {
+    budget: query_memory.Budget,
+    base_prep: usize,
+    combined_prep: usize,
+    references: ?[]MuveraPreparedReference = null,
+
+    fn init(scratch: Allocator, max_bytes: usize, preparation_bytes: ?*const usize) MuveraQueryState {
+        const base: usize = if (preparation_bytes) |p| p.* else 0;
+        return .{
+            .budget = .{ .backing = scratch, .max_bytes = max_bytes, .refund = true },
+            .base_prep = base,
+            .combined_prep = base,
+        };
+    }
+
+    fn deinit(self: *MuveraQueryState) void {
+        if (self.references) |refs| {
+            const a = self.budget.allocator();
+            for (refs) |r| a.free(r.values);
+            a.free(refs);
+            self.references = null;
+        }
+    }
+
+    fn ensurePrepared(
+        self: *MuveraQueryState,
+        seg_requested: usize,
+        def: schema_mod.FieldDef,
+        input: vector_contract.Input,
+        scoring_query: ?*const vector_contract.PreparedScoringQuery,
+    ) ![]const MuveraPreparedReference {
+        if (self.references) |existing| return existing;
+        const occupied_before = self.base_prep +| seg_requested;
+        self.budget.external = &occupied_before;
+        defer {
+            self.budget.external = null;
+            self.combined_prep = self.base_prep +| self.budget.requested;
+        }
+        const a = self.budget.allocator();
+        var encoder = muvera_mod.Encoder.init(a, def.vector_index.muvera, def.dimensions, def.metric, def.vector_datatype) catch |err| return if (err == error.OutOfMemory and self.budget.limited) error.QueryTooComplex else err;
+        defer encoder.deinit(a);
+        const ref_count: usize = if (scoring_query) |sq| sq.source.referenceCount() else 1;
+        const refs = a.alloc(MuveraPreparedReference, ref_count) catch |err| return if (err == error.OutOfMemory and self.budget.limited) error.QueryTooComplex else err;
+        var built: usize = 0;
+        errdefer {
+            for (refs[0..built]) |r| a.free(r.values);
+            a.free(refs);
+        }
+        for (0..ref_count) |i| {
+            const multi = if (scoring_query) |sq| sq.source.referenceAt(i).multi_dense else input.multi_dense;
+            const vals = a.alloc(f32, encoder.fde_dims) catch |err| return if (err == error.OutOfMemory and self.budget.limited) error.QueryTooComplex else err;
+            encoder.encodeQuery(a, multi, vals) catch |err| {
+                a.free(vals);
+                return if (err == error.OutOfMemory and self.budget.limited) error.QueryTooComplex else err;
+            };
+            var sq_norm: f64 = 0;
+            for (vals) |v| sq_norm += @as(f64, v) * v;
+            refs[i] = .{ .values = vals, .squared_norm = sq_norm, .rows = multi.rows };
+            built += 1;
+        }
+        self.references = refs;
+        return refs;
+    }
+};
+
+fn MuveraCompoundScorer(comptime Distance: type) type {
+    return struct {
+        query: *const vector_contract.PreparedScoringQuery,
+        distances: []const Distance,
+        references: []const MuveraPreparedReference,
+        field_metric: vectors_mod.Metric,
+        fde_dimensions: u16,
+        execution: *vector_contract.Execution,
+
+        pub fn score(self: @This(), doc: u32) !f64 {
+            return self.scoreWithWork(false, {}, doc);
+        }
+
+        pub fn scoreWithLocalWork(self: @This(), work: *execution_mod.LocalWork, doc: u32) !f64 {
+            return self.scoreWithWork(true, work, doc);
+        }
+
+        inline fn scoreWithWork(self: @This(), comptime local_work: bool, work: if (local_work) *execution_mod.LocalWork else void, doc: u32) !f64 {
+            const Similarity = struct {
+                distances: []const Distance,
+                references: []const MuveraPreparedReference,
+                field_metric: vectors_mod.Metric,
+                fde_dimensions: u16,
+                execution: *vector_contract.Execution,
+                work: if (local_work) *execution_mod.LocalWork else void,
+                doc: u32,
+                pub fn similarityAt(state: @This(), index: usize) !f32 {
+                    if (local_work)
+                        try state.execution.evaluateLocalWork(state.work)
+                    else
+                        try state.execution.evaluate();
+                    const raw = try state.distances[index].scoreQuery(state.doc);
+                    const rows_f: f64 = @floatFromInt(state.references[index].rows);
+                    const approx_dot: f64 = if (Distance == hnsw_mod.BinaryQueryDistance)
+                        (@as(f64, @floatFromInt(raw)) / @as(f64, @floatFromInt(state.fde_dimensions))) * rows_f
+                    else
+                        raw;
+                    const sim: f64 = if (state.field_metric == .cosine)
+                        0.5 * rows_f + 0.5 * approx_dot
+                    else
+                        approx_dot;
+                    return @floatCast(sim);
+                }
+            };
+            return try self.query.score(Similarity{
+                .distances = self.distances,
+                .references = self.references,
+                .field_metric = self.field_metric,
+                .fde_dimensions = self.fde_dimensions,
+                .execution = self.execution,
+                .work = work,
+                .doc = doc,
+            });
+        }
+    };
+}
+
 const DensePreparedReferences = struct {
     exact: []const vectors_mod.PreparedScorer,
     queries: []const vectors_mod.PreparedQuery = &.{},
@@ -375,8 +504,9 @@ fn DenseOriginalNavigationRows(comptime metric: vectors_mod.Metric, comptime dat
         }
 
         inline fn scoreWithWork(self: @This(), comptime local_work: bool, work: if (local_work) *execution_mod.LocalWork else void, doc: u32) !f64 {
-            const row = self.reader.rowBytes(self.field, doc);
-            const persisted_norm = if (metric == .cosine) self.reader.squaredNorm(self.field, doc) else 0;
+            var row_buf: [16384]u8 = undefined;
+            const row = try self.reader.readRowBytes(self.field, doc, &row_buf);
+            const persisted_norm = if (metric == .cosine) try self.reader.trySquaredNorm(self.field, doc) else 0;
             const Similarity = struct {
                 row: []const u8,
                 persisted_norm: f64,
@@ -534,11 +664,11 @@ fn MultiScorer(comptime RowScorer: type) type {
         }
         fn scoreReferenceGuard(self: @This(), index: usize, document: DocumentRows, guard: anytype) !f32 {
             var sum: f64 = 0;
-            if (comptime @hasDecl(RowScorer, "maxValidatedRangeWide")) {
+            if (comptime @hasDecl(RowScorer, "sumMaxRangeWide")) {
                 if (self.field.shared_rows) {
-                    for (self.references[index].rows) |*query_row| sum += try query_row.maxValidatedRangeWide(document.first, document.count, &guard);
+                    sum = try RowScorer.sumMaxRangeWide(true, self.references[index].rows, document.first, document.count, &guard);
                 } else {
-                    for (self.references[index].rows) |*query_row| sum += try query_row.maxRangeWide(document.first, document.count, &guard);
+                    sum = try RowScorer.sumMaxRangeWide(false, self.references[index].rows, document.first, document.count, &guard);
                 }
             } else {
                 for (self.references[index].rows) |*query_row| sum += try query_row.maxRangeWide(document.first, document.count, &guard);
@@ -740,6 +870,7 @@ pub const Context = struct {
         execution: *vector_contract.Execution,
         stats: *vector_index.Stats,
         collector: *search_mod.TopKCollector,
+        muvera_state: ?*MuveraQueryState = null,
 
         inline fn materializeFilter(
             self: *const SegmentCollection,
@@ -947,7 +1078,11 @@ pub const Context = struct {
             };
             // Multi-row policy deliberately differs from Dense: no ef_search
             // threshold or Dense estimated-visit test is introduced here.
-            if (options.mode == .automatic and base_count <= @max(options.exact_threshold, local_k)) {
+            const min_ann_docs: usize = if (config.algorithm == .muvera)
+                @max(options.exact_threshold, @max(local_k *| @as(usize, config.muvera.rescore_multiplier), 32))
+            else
+                @max(options.exact_threshold, local_k);
+            if (options.mode == .automatic and base_count <= min_ann_docs) {
                 self.stats.small_filter_segments += 1;
                 return .exact;
             }
@@ -1013,7 +1148,9 @@ pub const Context = struct {
                 inline else => |scorer| {
                     const needs_exact = switch (plan) {
                         .exact => true,
-                        .ann => |available| (switch (field.quantization) {
+                        .ann => |available| (if (def.vector_index.algorithm == .muvera)
+                            try self.collectMultiAnnMuvera(false, budget, &field, available, base_eligibility, scorer, local_k, ord)
+                        else switch (field.quantization) {
                             .none => try self.collectMultiAnnExact(budget, available, base_eligibility, scorer, local_k, ord),
                             inline .scalar8, .binary, .product8, .rotated4 => |quantization| try self.collectMultiAnnQuantized(false, quantization, budget, available, base_eligibility, scorer, local_k, ord),
                         }) == .exact_fallback,
@@ -1036,6 +1173,115 @@ pub const Context = struct {
                 }
             }.lessThan);
             return candidates[0..cap];
+        }
+
+        fn collectMultiAnnMuvera(
+            self: *const SegmentCollection,
+            comptime compound: bool,
+            budget: *query_memory.Budget,
+            field: *const extra_mod.Reader.Field,
+            graph: hnsw_mod.Reader,
+            base: BaseEligibility,
+            exact_scorer: anytype,
+            local_k: usize,
+            ord: usize,
+        ) !CandidateOutcome {
+            const def = self.context.schema.field(self.field);
+            const mstate = self.muvera_state orelse return error.InvalidQuery;
+            const refs = try mstate.ensurePrepared(budget.requested, def, self.input, self.scoring_query);
+            const scratch = budget.allocator();
+            const fde_vr = try field.fdeVectors();
+            var fde_vf = fde_vr.field(self.field) orelse return error.CorruptFile;
+            if (try field.fdeQuantizedReader()) |qr| {
+                const qf = qr.field(self.field) orelse return error.CorruptFile;
+                fde_vf.quantized = qf.navigationStorage() orelse return error.CorruptFile;
+            }
+            const graph_field = graph.field(self.field) orelse return error.CorruptFile;
+            const fde_k: usize = @min(@as(usize, base.count), @max(local_k *| @as(usize, def.vector_index.muvera.rescore_multiplier), 32));
+
+            var bounded_options = self.execution.options;
+            const used_before = budget.requested +| (if (budget.external) |ext| ext.* else 0);
+            if (used_before >= self.execution.options.max_workspace_bytes) return error.QueryTooComplex;
+            bounded_options.max_workspace_bytes = self.execution.options.max_workspace_bytes - used_before;
+
+            const ann_timer = VectorPhaseTimer.start(self.context.io, self.stats);
+            const result = if (!compound) nearest_blk: {
+                const fde_q = vectors_mod.PreparedQuery{
+                    .values = refs[0].values,
+                    .squared_norm = refs[0].squared_norm,
+                    .metric = .dot,
+                };
+                break :nearest_blk try hnsw_mod.searchControlledQuery(scratch, graph, graph_field, fde_vr, fde_vf, fde_q, base.membership.*, fde_k, bounded_options, self.execution);
+            } else switch (def.vector_index.quantization) {
+                .none => compound_orig: {
+                    const Dist = hnsw_mod.QueryDistance(vectors_mod.Reader, .float32, .dot);
+                    const distances = try scratch.alloc(Dist, refs.len);
+                    for (distances, refs) |*d, ref| {
+                        d.* = .{ .reader = fde_vr, .field = fde_vf, .query = ref.values, .query_norm = ref.squared_norm };
+                    }
+                    const used_now = budget.requested +| (if (budget.external) |ext| ext.* else 0);
+                    if (used_now >= self.execution.options.max_workspace_bytes) return error.QueryTooComplex;
+                    bounded_options.max_workspace_bytes = self.execution.options.max_workspace_bytes - used_now;
+                    const nav = MuveraCompoundScorer(Dist){
+                        .query = self.scoring_query.?,
+                        .distances = distances,
+                        .references = refs,
+                        .field_metric = def.metric,
+                        .fde_dimensions = fde_vf.dimensions,
+                        .execution = self.execution,
+                    };
+                    break :compound_orig try hnsw_mod.searchControlledScored(scratch, graph, graph_field, base.membership.*, fde_k, bounded_options, self.execution, nav);
+                },
+                inline .scalar8, .binary, .product8, .rotated4 => |q| compound_quant: {
+                    const Dist = NavigationDistance(q);
+                    const distances = try scratch.alloc(Dist, refs.len);
+                    var d_built: usize = 0;
+                    defer for (distances[0..d_built]) |d| d.deinit(scratch);
+                    for (distances, refs) |*d, ref| {
+                        d.* = try Dist.init(scratch, fde_vf, ref.values, ref.squared_norm);
+                        d_built += 1;
+                    }
+                    const used_now = budget.requested +| (if (budget.external) |ext| ext.* else 0);
+                    if (used_now >= self.execution.options.max_workspace_bytes) return error.QueryTooComplex;
+                    bounded_options.max_workspace_bytes = self.execution.options.max_workspace_bytes - used_now;
+                    const nav = MuveraCompoundScorer(Dist){
+                        .query = self.scoring_query.?,
+                        .distances = distances,
+                        .references = refs,
+                        .field_metric = def.metric,
+                        .fde_dimensions = fde_vf.dimensions,
+                        .execution = self.execution,
+                    };
+                    break :compound_quant try hnsw_mod.searchControlledScored(scratch, graph, graph_field, base.membership.*, fde_k, bounded_options, self.execution, nav);
+                },
+            };
+            ann_timer.finish(self.stats, "ann_ns");
+
+            if (!self.annResultReady(result, local_k)) return .exact_fallback;
+            const rescore_timer = VectorPhaseTimer.start(self.context.io, self.stats);
+            defer rescore_timer.finish(self.stats, "rescore_ns");
+            const rescore_cap: ?usize = switch (def.vector_index.quantization) {
+                .binary, .product8 => null,
+                .none, .scalar8, .rotated4 => fde_k,
+            };
+            const chosen: []const hnsw_mod.Candidate = if (rescore_cap) |cap| blk: {
+                if (result.candidates.len <= cap) break :blk result.candidates;
+                std.mem.sortUnstable(hnsw_mod.Candidate, result.candidates, {}, struct {
+                    fn lessThan(_: void, lhs: hnsw_mod.Candidate, rhs: hnsw_mod.Candidate) bool {
+                        return lhs.score > rhs.score or (lhs.score == rhs.score and lhs.doc < rhs.doc);
+                    }
+                }.lessThan);
+                break :blk result.candidates[0..cap];
+            } else result.candidates;
+            for (chosen) |candidate| {
+                if (!base.membership.contains(candidate.doc)) return error.CorruptFile;
+                const before = self.execution.evaluations;
+                const score = try exact_scorer.scoreDocument(candidate.doc);
+                self.stats.distance_evaluations += self.execution.evaluations - before;
+                self.stats.rescored_documents += 1;
+                try self.collector.push(.{ .segment_ord = @intCast(ord), .doc_id = candidate.doc, .score = score });
+            }
+            return .complete;
         }
 
         fn collectMultiAnnExact(
@@ -1283,7 +1529,9 @@ pub const Context = struct {
                     inline else => |scorer| {
                         const needs_exact = switch (plan) {
                             .exact => true,
-                            .ann => |available| (switch (field.quantization) {
+                            .ann => |available| (if (def.vector_index.algorithm == .muvera)
+                                try self.collectMultiAnnMuvera(true, budget, &field, available, base_eligibility, scorer, local_k, ord)
+                            else switch (field.quantization) {
                                 .none => try self.collectMultiAnnExact(budget, available, base_eligibility, scorer, local_k, ord),
                                 inline .scalar8, .binary, .product8, .rotated4 => |quantization| try self.collectMultiAnnQuantized(true, quantization, budget, available, base_eligibility, scorer, local_k, ord),
                             }) == .exact_fallback,
@@ -1606,6 +1854,10 @@ pub const Context = struct {
         defer collector.deinit();
         collector.min_score = execution.options.min_score;
         collector.key_order = self.key_order;
+        const use_muvera = method != .dense and self.schema.field(field_id).vector_index.algorithm == .muvera;
+        var muvera_state: MuveraQueryState = if (use_muvera) MuveraQueryState.init(scratch, execution.options.max_workspace_bytes, preparation_bytes) else undefined;
+        defer if (use_muvera) muvera_state.deinit();
+        const effective_prep: ?*const usize = if (use_muvera) &muvera_state.combined_prep else preparation_bytes;
         const collection = SegmentCollection{
             .context = self,
             .scratch = scratch,
@@ -1616,11 +1868,12 @@ pub const Context = struct {
             .execution = execution,
             .stats = stats,
             .collector = &collector,
+            .muvera_state = if (use_muvera) &muvera_state else null,
         };
         var storage = std.heap.ArenaAllocator.init(scratch);
         defer storage.deinit();
         for (self.segments, 0..) |*seg, ord| {
-            var budget = query_memory.Budget{ .backing = storage.allocator(), .max_bytes = execution.options.max_workspace_bytes, .external = preparation_bytes };
+            var budget = query_memory.Budget{ .backing = storage.allocator(), .max_bytes = execution.options.max_workspace_bytes, .external = effective_prep };
             (switch (method) {
                 .dense => collection.collectDense(&budget, seg, ord),
                 .extra => collection.collectExtra(&budget, seg, ord),
@@ -2532,4 +2785,260 @@ test "ZS-395 validateStored on top_k=0, feedback coefficients, float32 dot compo
         },
     };
     try std.testing.expectError(error.UnpreparedTie, ctx.collectInputWithScratch(mem, a, sparse_fid, .{ .sparse = .{ .indices = &.{0}, .values = &.{1.0} } }, 1, null, null, .{}));
+}
+
+test "ZS-505 MUVERA multi-vector indexing, quantizations, compound scoring, hybridInput, merge, budgets, and corrupt-header rejection" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const snapshot_mod = @import("../../index/catalog/snapshot.zig");
+    const integrity_mod = @import("../../index/catalog/integrity.zig");
+
+    // 1. Schema & Config validation invariants + snapshot_id sensitivity.
+    {
+        var bad = schema_mod.Schema.init(a);
+        defer bad.deinit();
+        try std.testing.expectError(error.InvalidVector, bad.addField(.{
+            .name = "dense_muvera",
+            .type = .vector,
+            .dimensions = 8,
+            .metric = .cosine,
+            .vector_index = .{ .algorithm = .muvera },
+        }));
+        try std.testing.expectError(error.InvalidVector, bad.addField(.{
+            .name = "sparse_muvera",
+            .type = .vector,
+            .vector_kind = .sparse,
+            .metric = .dot,
+            .vector_index = .{ .algorithm = .muvera },
+        }));
+        try std.testing.expectError(error.InvalidVector, bad.addField(.{
+            .name = "l2_muvera",
+            .type = .vector,
+            .vector_kind = .multi_dense,
+            .dimensions = 8,
+            .metric = .l2,
+            .vector_index = .{ .algorithm = .muvera },
+        }));
+        try std.testing.expectError(error.InvalidVector, bad.addField(.{
+            .name = "manhattan_muvera",
+            .type = .vector,
+            .vector_kind = .multi_dense,
+            .dimensions = 8,
+            .metric = .manhattan,
+            .vector_index = .{ .algorithm = .muvera },
+        }));
+        try std.testing.expectError(error.NotVector, bad.addField(.{
+            .name = "text_muvera",
+            .type = .text,
+            .vector_index = .{ .algorithm = .muvera },
+        }));
+        try std.testing.expectError(error.InvalidAnnOptions, bad.addField(.{
+            .name = "too_wide_fde",
+            .type = .vector,
+            .vector_kind = .multi_dense,
+            .dimensions = 64,
+            .metric = .cosine,
+            .vector_index = .{ .algorithm = .muvera, .muvera = .{ .num_repetitions = 20, .simhash_projections = 4, .projection_dimensions = 32 } },
+        }));
+
+        var s1 = schema_mod.Schema.init(a);
+        defer s1.deinit();
+        _ = try s1.addField(.{
+            .name = "mv",
+            .type = .vector,
+            .vector_kind = .multi_dense,
+            .dimensions = 16,
+            .metric = .cosine,
+            .vector_index = .{ .algorithm = .muvera, .muvera = .{ .num_repetitions = 8, .simhash_projections = 3, .projection_dimensions = 8, .seed = 11 } },
+        });
+        var s2 = schema_mod.Schema.init(a);
+        defer s2.deinit();
+        _ = try s2.addField(.{
+            .name = "mv",
+            .type = .vector,
+            .vector_kind = .multi_dense,
+            .dimensions = 16,
+            .metric = .cosine,
+            .vector_index = .{ .algorithm = .muvera, .muvera = .{ .num_repetitions = 8, .simhash_projections = 3, .projection_dimensions = 8, .seed = 22 } },
+        });
+        try std.testing.expect(!std.mem.eql(u8, &snapshot_mod.snapshot(&s1, &.{}), &snapshot_mod.snapshot(&s2, &.{})));
+    }
+
+    // 2. End-to-end indexing across .cosine and .dot, all 5 quantizations, missing docs, filter, compound query, hybridInput, delete, optimize() merge, reopen, checkIndex.
+    inline for (.{ .cosine, .dot }) |metric| {
+        var fixture = try test_index.Index.init();
+        defer fixture.deinit();
+        var schema = schema_mod.Schema.init(a);
+        defer schema.deinit();
+        _ = try schema.addField(.{ .name = "title", .type = .text, .indexed = true, .stored = true }); // 0
+        _ = try schema.addField(.{ .name = "tag", .type = .string, .indexed = true, .stored = true }); // 1
+        inline for (.{ .none, .scalar8, .binary, .product8, .rotated4 }, .{ "mv_none", "mv_sq8", "mv_bin", "mv_pq8", "mv_rot4" }) |quant, fname| {
+            _ = try schema.addField(.{
+                .name = fname,
+                .type = .vector,
+                .vector_kind = .multi_dense,
+                .dimensions = 16,
+                .metric = metric,
+                .vector_datatype = if (quant == .rotated4) .float16 else .float32,
+                .stored = true,
+                .vector_index = .{
+                    .algorithm = .muvera,
+                    .quantization = quant,
+                    .hnsw = .{ .m = 12, .ef_construction = 64 },
+                    .muvera = .{ .num_repetitions = 8, .simhash_projections = 3, .projection_dimensions = 8, .rescore_multiplier = 4 },
+                },
+            });
+        }
+
+        var writer = try lib_mod.IndexWriter.create(a, io, fixture.path(), &schema);
+        defer writer.deinit();
+
+        // Target query has 3 distinct 16-d tokens. Doc 17 embeds those 3 tokens among 6 tokens; other docs have orthogonal/shifted token clouds; doc 5 has null multi_vectors.
+        const q_tokens = [_]f32{
+            1.0, 0.2, -0.3, 0.8, 0.1, -0.5, 0.4, 0.9, -0.2, 0.7, 0.3, -0.6, 0.5, 0.1, -0.4, 0.2,
+            -0.6, 0.9, 0.4, -0.1, 0.7, 0.3, -0.8, 0.2, 0.5, -0.3, 0.8, 0.1, -0.7, 0.6, 0.2, -0.5,
+            0.3, -0.4, 0.9, 0.5, -0.8, 0.2, 0.6, -0.7, 0.1, 0.4, -0.5, 0.9, 0.2, -0.3, 0.8, 0.6,
+        };
+        for (0..48) |doc_idx| {
+            const title = if (doc_idx == 17 or doc_idx == 33) "colbert late interaction zig" else "ordinary document";
+            const tag = if (doc_idx % 2 == 1) "keep" else "even";
+            if (doc_idx == 5) {
+                try writer.addEncodedDocument(.{
+                    .fields = &.{ .{ .field_id = 0, .value = title }, .{ .field_id = 1, .value = tag } },
+                });
+                continue;
+            }
+            var tok_buf: [6 * 16]f32 = undefined;
+            for (0..6) |r| {
+                for (0..16) |d| {
+                    const phase: f32 = @as(f32, @floatFromInt(doc_idx * 17 + r * 7 + d * 3));
+                    tok_buf[r * 16 + d] = @sin(phase * 0.37) + 0.5 * @cos(phase * 0.19);
+                }
+            }
+            if (doc_idx == 17) {
+                @memcpy(tok_buf[3 * 16 .. 6 * 16], &q_tokens);
+            }
+            try writer.addEncodedDocument(.{
+                .fields = &.{ .{ .field_id = 0, .value = title }, .{ .field_id = 1, .value = tag } },
+                .multi_vectors = &.{
+                    .{ .field_id = 2, .values = &tok_buf, .rows = 6 },
+                    .{ .field_id = 3, .values = &tok_buf, .rows = 6 },
+                    .{ .field_id = 4, .values = &tok_buf, .rows = 6 },
+                    .{ .field_id = 5, .values = &tok_buf, .rows = 6 },
+                    .{ .field_id = 6, .values = &tok_buf, .rows = 6 },
+                },
+            });
+            if (doc_idx == 23) try writer.flushSegment();
+        }
+        try writer.commit();
+
+        const q_input = vector_contract.Input{ .multi_dense = .{ .values = &q_tokens, .rows = 3 } };
+        const neg_row = [_]f32{ -1.0, -0.2, 0.3, -0.8, -0.1, 0.5, -0.4, -0.9, 0.2, -0.7, -0.3, 0.6, -0.5, -0.1, 0.4, -0.2 };
+        const neg_inputs = [_]vector_contract.Input{.{ .multi_dense = .{ .values = &neg_row, .rows = 1 } }};
+        const compound: vector_contract.ScoringQuery = .{ .recommend_sum_scores = .{ .positives = &.{q_input}, .negatives = &neg_inputs } };
+        const keep_filter: search_mod.Query = .{ .root = .{ .term = .{ .field = 1, .term = "keep" } } };
+        const lex_query: search_mod.Query = .{ .root = .{ .term = .{ .field = 0, .term = "colbert" } } };
+
+        for (0..2) |phase| {
+            if (phase == 1) {
+                _ = try writer.deleteTerm("tag", "even");
+                try writer.optimize();
+                try writer.commit();
+            }
+            try integrity_mod.checkIndex(a, io, fixture.path());
+            var reader = try lib_mod.IndexReader.open(a, io, fixture.path());
+            defer reader.deinit();
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const mem = arena.allocator();
+
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |fid| {
+                for ([_]?search_mod.Query{ null, keep_filter }) |flt| {
+                    const exact = try reader.vectorSearch(mem, fid, q_input, 5, flt, .{ .mode = .exact });
+                    const ann = try reader.vectorSearch(mem, fid, q_input, 5, flt, .{ .mode = .ann, .ef_search = 48 });
+                    try std.testing.expectEqual(@as(usize, 5), ann.hits.len);
+                    try std.testing.expect(ann.stats.ann_segments > 0);
+                    try std.testing.expect(ann.stats.rescored_documents > 0);
+                    // Top-1 document (doc 17) must match exact top-1 and carry exact rescored MaxSim score!
+                    try std.testing.expectEqual(exact.hits[0].segment_ord, ann.hits[0].segment_ord);
+                    try std.testing.expectEqual(exact.hits[0].doc_id, ann.hits[0].doc_id);
+                    try std.testing.expectApproxEqAbs(exact.hits[0].score, ann.hits[0].score, 1e-5);
+
+                    const ec = try reader.vectorQuery(mem, fid, compound, 5, flt, .{ .mode = .exact });
+                    const ac = try reader.vectorQuery(mem, fid, compound, 5, flt, .{ .mode = .ann, .ef_search = 48 });
+                    try std.testing.expectEqual(@as(usize, 5), ac.hits.len);
+                    try std.testing.expect(ac.stats.ann_segments > 0);
+                    try std.testing.expectEqual(ec.hits[0].doc_id, ac.hits[0].doc_id);
+                    try std.testing.expectApproxEqAbs(ec.hits[0].score, ac.hits[0].score, 1e-5);
+                }
+
+                // Hybrid BM25 + MUVERA multi-vector RRF search (direct, prepared, and owned).
+                const hyb = try reader.hybridInputSearch(mem, lex_query, fid, q_input, 5, keep_filter, .{
+                    .vector_search = .{ .mode = .ann, .ef_search = 48 },
+                });
+                try std.testing.expect(hyb.hits.len >= 2);
+                try std.testing.expect(hyb.vector_stats.ann_segments > 0);
+
+                var prep_lex = try reader.prepare(a, lex_query);
+                defer prep_lex.deinit();
+                var prep_flt = try reader.prepare(a, keep_filter);
+                defer prep_flt.deinit();
+                var hyb_owned = try reader.hybridInputOwnedPrepared(a, &prep_lex, fid, q_input, 5, &prep_flt, .{
+                    .vector_search = .{ .mode = .ann, .ef_search = 48 },
+                }, 4 * 1024 * 1024);
+                defer hyb_owned.deinit();
+                try std.testing.expectEqualSlices(search_mod.Hit, hyb.hits, hyb_owned.hits);
+
+                // Visit-limit = 1 triggers exact fallback and still returns exact top-K.
+                const exact_all = try reader.vectorSearch(mem, fid, q_input, 5, null, .{ .mode = .exact });
+                const fallback_res = try reader.vectorSearch(mem, fid, q_input, 5, null, .{ .mode = .ann, .visit_limit = 1 });
+                try std.testing.expect(fallback_res.stats.fallback_segments > 0);
+                try std.testing.expectEqualSlices(search_mod.Hit, exact_all.hits, fallback_res.hits);
+
+                // Resource budgets and cancellation.
+                try std.testing.expectError(error.QueryTooComplex, reader.vectorSearch(mem, fid, q_input, 5, null, .{ .mode = .ann, .max_workspace_bytes = 64 }));
+                try std.testing.expectError(error.QueryTooComplex, reader.vectorSearch(mem, fid, q_input, 5, null, .{ .mode = .ann, .max_distance_evaluations = 1 }));
+                var cancelled = std.atomic.Value(bool).init(true);
+                try std.testing.expectError(error.SearchCancelled, reader.vectorSearch(mem, fid, q_input, 5, null, .{ .mode = .ann, .cancelled = &cancelled }));
+            }
+        }
+    }
+
+    // 3. Corrupt `.vextra` FDE header tampering fails closed with `error.CorruptFile`.
+    {
+        const rows = [_]?vector_contract.Input{
+            .{ .multi_dense = .{ .values = &.{ 1.0, 0.5, -0.5, 0.25, 0.75, -1.0, 0.5, 0.5 }, .rows = 2 } },
+            .{ .multi_dense = .{ .values = &.{ -0.5, 1.0, 0.25, -0.75 }, .rows = 1 } },
+        };
+        var image: std.ArrayList(u8) = .empty;
+        defer image.deinit(a);
+        try extra_mod.write(&image, a, rows.len, &.{.{
+            .field = 0,
+            .kind = .multi_dense,
+            .dimensions = 4,
+            .metric = .cosine,
+            .rows = .{ .inputs = &rows },
+            .muvera = .{
+                .muvera = .{ .num_repetitions = 4, .simhash_projections = 2, .projection_dimensions = 4 },
+                .hnsw = .{ .m = 4, .ef_construction = 16 },
+            },
+        }});
+        const valid_reader = try extra_mod.Reader.init(image.items);
+        const vf = valid_reader.field(0).?;
+        try std.testing.expect(vf.fde_index);
+        const hdr = try vf.fdeHeader();
+        try std.testing.expectEqual(@as(u16, 4 * 4 * 4), hdr.fde_dimensions);
+
+        // Corrupt reserved bytes in FDE header and recompute outer CRC32 so inner FDE validation catches it!
+        const extra_slice = vf.extra.slice;
+        const extra_off = @intFromPtr(extra_slice.ptr) - @intFromPtr(image.items.ptr);
+        const count = std.mem.readInt(u32, extra_slice[0..4], .little);
+        const rows_len_off = 4 + @as(usize, count) * 4;
+        const rows_len: usize = @intCast(std.mem.readInt(u64, extra_slice[rows_len_off..][0..8], .little));
+        const fde_hdr_off = extra_off + rows_len_off + 8 + rows_len;
+        image.items[fde_hdr_off + 6] = 1; // reserved != 0
+        const crc_off = image.items.len - 4;
+        std.mem.writeInt(u32, image.items[crc_off..][0..4], std.hash.crc.@"CRC-32/ISO-HDLC".hash(image.items[0..crc_off]), .little);
+        try std.testing.expectError(error.CorruptFile, extra_mod.Reader.init(image.items));
+    }
 }

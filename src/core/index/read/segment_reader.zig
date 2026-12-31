@@ -67,10 +67,10 @@ pub const SegmentBase = opaque {
         presence_reader: presence_mod.Reader,
         norm_file: ?[]u8 = null, // 작으므로 통째로 읽는다
         column_owner: ?*column_codec.MappedOwner = null,
-        vector_map: ?directory.MappedFile = null,
+        vector_file: ?directory.BlockReader = null,
         vector_reader: ?vectors_mod.Reader = null,
         live_vector_counts: []u32 = &.{},
-        vector_extra_map: ?directory.MappedFile = null,
+        vector_extra_file: ?directory.BlockReader = null,
         vector_extra: ?vector_extra_mod.Reader = null,
         multi_graphs: []?hnsw_mod.Reader = &.{},
         vector_backend: vector_index.Reader = .{},
@@ -114,10 +114,10 @@ pub const SegmentBase = opaque {
         if (owned.norm_file) |f| gpa.free(f);
         gpa.free(owned.norm_columns);
         if (owned.column_owner) |owner| owner.deinit(gpa);
-        if (owned.vector_map) |*vm| vm.destroy();
+        if (owned.vector_file) |*vf| vf.close();
         gpa.free(owned.live_vector_counts);
         gpa.free(owned.multi_graphs);
-        if (owned.vector_extra_map) |*map| map.destroy();
+        if (owned.vector_extra_file) |*ef| ef.close();
         owned.vector_backend.deinit();
         owned.docstore.deinit();
         owned.store_map.destroy();
@@ -156,10 +156,10 @@ pub const SegmentReader = struct {
     presence_reader: presence_mod.Reader,
     norm_file: ?[]u8,
     column_owner: ?*column_codec.MappedOwner,
-    vector_map: ?*const directory.MappedFile,
+    vector_file: ?*const directory.BlockReader,
     vector_reader: ?vectors_mod.Reader,
     live_vector_counts: []u32,
-    vector_extra_map: ?*const directory.MappedFile,
+    vector_extra_file: ?*const directory.BlockReader,
     vector_extra: ?vector_extra_mod.Reader,
     multi_graphs: []?hnsw_mod.Reader,
     vector_backend: *const vector_index.Reader,
@@ -195,10 +195,10 @@ pub const SegmentReader = struct {
             .presence_reader = owned.presence_reader,
             .norm_file = owned.norm_file,
             .column_owner = owned.column_owner,
-            .vector_map = if (owned.vector_map) |*value| value else null,
+            .vector_file = if (owned.vector_file) |*value| value else null,
             .vector_reader = owned.vector_reader,
             .live_vector_counts = owned.live_vector_counts,
-            .vector_extra_map = if (owned.vector_extra_map) |*value| value else null,
+            .vector_extra_file = if (owned.vector_extra_file) |*value| value else null,
             .vector_extra = owned.vector_extra,
             .multi_graphs = owned.multi_graphs,
             .vector_backend = &owned.vector_backend,
@@ -333,15 +333,15 @@ pub const SegmentReader = struct {
     /// scoring. Delta rows are bound by their own mapping owner.
     pub fn vectorOriginals(self: *const SegmentReader, field: u16) !vectors_mod.ImmutableReader {
         if (self.vector_reader) |reader| if (reader.field(field) != null) {
-            const mapping = if (self.vector_map) |map| map else return error.CorruptFile;
-            return vectors_mod.ImmutableReader.init(mapping, reader);
+            const file = if (self.vector_file) |f| f else return error.CorruptFile;
+            return vectors_mod.ImmutableReader.init(file, reader);
         };
         const supplementary = self.vector_extra orelse return error.CorruptFile;
         const f = supplementary.field(field) orelse return error.CorruptFile;
         if (f.kind != .multi_dense) return error.InvalidVector;
         const rows = f.rows();
-        const mapping = if (self.vector_extra_map) |map| map else return error.CorruptFile;
-        return vectors_mod.ImmutableReader.init(mapping, rows);
+        const file = if (self.vector_extra_file) |ef| ef else return error.CorruptFile;
+        return vectors_mod.ImmutableReader.init(file, rows);
     }
     pub fn vectorRow(self: *const SegmentReader, field: u16, doc: u32) !row_mod.Row {
         if (doc >= self.meta.num_docs) return error.InvalidDocument;
@@ -382,8 +382,8 @@ pub const SegmentReader = struct {
         if (std.mem.eql(u8, ext, directory.ext_strings)) return if (self.strings_file) |r| r.slice() else null;
         if (std.mem.eql(u8, ext, directory.ext_numeric_lists)) return if (self.numeric_file) |r| r.slice() else null;
         if (std.mem.eql(u8, ext, directory.ext_column)) return if (self.column_owner) |owner| owner.integrityBytes() else null;
-        if (std.mem.eql(u8, ext, directory.ext_vector)) return if (self.vector_map) |map| map.bytes() else null;
-        if (std.mem.eql(u8, ext, "vextra")) return if (self.vector_extra_map) |map| map.bytes() else null;
+        if (std.mem.eql(u8, ext, directory.ext_vector)) return if (self.vector_file) |r| r.slice() else null;
+        if (std.mem.eql(u8, ext, "vextra")) return if (self.vector_extra_file) |r| r.slice() else null;
         if (std.mem.eql(u8, ext, directory.ext_graph)) return self.vector_backend.integrityBytes();
         return self.columns.integrityBytes(ext) orelse self.payload.integrityBytes(ext);
     }
@@ -396,6 +396,9 @@ pub const SegmentReader = struct {
         if (std.mem.eql(u8, ext, directory.ext_numeric_lists)) return if (self.numeric_reader) |reader| reader.integrityReceipt() else null;
         if (std.mem.eql(u8, ext, directory.ext_strings)) return if (self.strings_reader) |reader| reader.integrityReceipt() else null;
         if (std.mem.eql(u8, ext, directory.ext_binary)) return if (self.binary_reader) |reader| reader.integrityReceipt() else null;
+        if (std.mem.eql(u8, ext, directory.ext_vector)) return if (self.vector_reader) |reader| reader.integrityReceipt() else null;
+        if (std.mem.eql(u8, ext, "vextra")) return if (self.vector_extra) |reader| reader.integrityReceipt() else null;
+        if (std.mem.eql(u8, ext, directory.ext_graph)) return self.vector_backend.integrityReceipt();
         return self.columns.integrityReceipt(ext) orelse self.payload.integrityReceipt(ext);
     }
 
@@ -555,16 +558,32 @@ pub const SegmentReader = struct {
                 if (((try numeric_reader.?.field(@intCast(fid))) != null) != (def.multi_valued and def.type.isNumeric())) return error.CorruptFile;
             }
         }
-        var vector_map: ?directory.MappedFile = null;
-        errdefer if (vector_map) |*vm| vm.destroy();
-        var vector_reader: ?vectors_mod.Reader = null;
+        var has_any_vector = false;
+        var has_dense_vector = false;
+        var all_dense_on_disk = true;
+        var has_extra_on_disk = false;
+        var all_extra_on_disk = true;
         for (schema.fields.items) |def| {
             if (def.type != .vector) continue;
-            if (vector_map == null) {
-                vector_map = try dir.mapSegmentFile(id, directory.ext_vector);
-                vector_reader = try vectors_mod.Reader.init(vector_map.?.bytes());
-                if (vector_reader.?.num_docs != meta.num_docs) return error.CorruptFile;
+            has_any_vector = true;
+            if (def.vector_kind == .dense) {
+                has_dense_vector = true;
+                if (!def.vector_index.on_disk) all_dense_on_disk = false;
+                if (def.vector_index.quantization != .none) all_extra_on_disk = false;
+            } else {
+                if (def.vector_index.on_disk) has_extra_on_disk = true else all_extra_on_disk = false;
             }
+        }
+        const force_vector_paged = if (has_dense_vector) all_dense_on_disk else (has_extra_on_disk and all_extra_on_disk);
+        const force_extra_paged = has_extra_on_disk and all_extra_on_disk;
+
+        var vector_file: ?directory.BlockReader = null;
+        errdefer if (vector_file) |*vf| vf.close();
+        var vector_reader: ?vectors_mod.Reader = null;
+        if (has_any_vector) {
+            vector_file = try dir.openBlockReaderMode(id, directory.ext_vector, force_vector_paged);
+            vector_reader = try vectors_mod.Reader.initSource(vector_file.?.byteSource());
+            if (vector_reader.?.num_docs != meta.num_docs) return error.CorruptFile;
         }
         var vector_fields: u16 = 0;
         for (schema.fields.items, 0..) |def, fid| {
@@ -574,14 +593,14 @@ pub const SegmentReader = struct {
             if (field.dimensions != def.dimensions or field.metric != def.metric or field.datatype != def.vector_datatype) return error.CorruptFile;
         }
         if (vector_reader) |vr| if (vr.num_fields != vector_fields) return error.CorruptFile;
-        var vector_extra_map: ?directory.MappedFile = null;
-        errdefer if (vector_extra_map) |*map| map.destroy();
+        var vector_extra_file: ?directory.BlockReader = null;
+        errdefer if (vector_extra_file) |*ef| ef.close();
         var vector_extra: ?vector_extra_mod.Reader = null;
         var multi_graphs: []?hnsw_mod.Reader = &.{};
         errdefer gpa.free(multi_graphs);
         if (vector_extra_mod.expected(schema)) {
-            vector_extra_map = try dir.mapSegmentFile(id, "vextra");
-            vector_extra = try vector_extra_mod.Reader.init(vector_extra_map.?.bytes());
+            vector_extra_file = try dir.openBlockReaderMode(id, "vextra", force_extra_paged);
+            vector_extra = try vector_extra_mod.Reader.initSource(vector_extra_file.?.byteSource());
             if (vector_extra.?.docs != meta.num_docs) return error.CorruptFile;
             multi_graphs = try gpa.alloc(?hnsw_mod.Reader, schema.numFields());
             @memset(multi_graphs, null);
@@ -601,12 +620,24 @@ pub const SegmentReader = struct {
                             if (field.present(@intCast(doc)) != original.present(dense, @intCast(doc))) return error.CorruptFile;
                         }
                     } else if (field.kind == .multi_dense) {
-                        const image = field.graphImage();
-                        if ((image.len != 0) != (def.vector_index.algorithm == .hnsw)) return error.CorruptFile;
-                        if (image.len != 0) {
-                            multi_graphs[fid] = try hnsw_mod.Reader.init(image);
+                        if (field.fde_index != (def.vector_index.algorithm == .muvera)) return error.CorruptFile;
+                        if (field.fde_index) {
+                            const hdr = try field.fdeHeader();
+                            const mcfg = def.vector_index.muvera;
+                            if (hdr.num_repetitions != mcfg.num_repetitions or
+                                hdr.simhash_projections != mcfg.simhash_projections or
+                                hdr.projection_dimensions != mcfg.projection_dimensions or
+                                hdr.fde_dimensions != mcfg.fdeDimensionsFor(def.dimensions) or
+                                hdr.seed != mcfg.seed) return error.CorruptFile;
+                        }
+                        const graph_src = field.graphSource();
+                        const expects_graph = def.vector_index.algorithm == .hnsw or def.vector_index.algorithm == .muvera;
+                        if ((graph_src.len() != 0) != expects_graph) return error.CorruptFile;
+                        if (graph_src.len() != 0) {
+                            multi_graphs[fid] = try hnsw_mod.Reader.initSource(graph_src);
                             const graph_field = multi_graphs[fid].?.field(@intCast(fid)) orelse return error.CorruptFile;
                             if (graph_field.m != def.vector_index.hnsw.m) return error.CorruptFile;
+                            if (field.fde_index and graph_field.binary_shortcuts) return error.CorruptFile;
                         }
                     }
                 }
@@ -729,10 +760,10 @@ pub const SegmentReader = struct {
             .norm_file = norm_file,
             .column_owner = column_owner,
             .column_reader = column_reader,
-            .vector_map = vector_map,
+            .vector_file = vector_file,
             .vector_reader = vector_reader,
             .live_vector_counts = live_vector_counts,
-            .vector_extra_map = vector_extra_map,
+            .vector_extra_file = vector_extra_file,
             .vector_extra = vector_extra,
             .multi_graphs = multi_graphs,
             .vector_backend = vector_backend,

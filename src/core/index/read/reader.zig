@@ -495,12 +495,18 @@ pub const IndexReader = struct {
 
     /// Both retrieval branches apply the same eligibility filter before candidate truncation.
     pub fn hybrid(self: *const IndexReader, arena: Allocator, lexical: search_mod.Query, field_id: u16, vector: []const f32, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions) ![]search_mod.Hit {
-        return (try self.hybridSearch(arena, lexical, field_id, vector, top_k, filter, options)).hits;
+        return self.hybridInput(arena, lexical, field_id, .{ .dense = vector }, top_k, filter, options);
+    }
+    pub fn hybridInput(self: *const IndexReader, arena: Allocator, lexical: search_mod.Query, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions) ![]search_mod.Hit {
+        return (try self.hybridInputSearch(arena, lexical, field_id, input, top_k, filter, options)).hits;
     }
     pub fn hybridSearch(self: *const IndexReader, arena: Allocator, lexical: search_mod.Query, field_id: u16, vector: []const f32, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
-        return self.hybridWithScratch(arena, self.gpa, lexical, field_id, vector, top_k, filter, options);
+        return self.hybridInputSearch(arena, lexical, field_id, .{ .dense = vector }, top_k, filter, options);
     }
-    fn hybridWithScratch(self: *const IndexReader, arena: Allocator, scratch_backing: Allocator, lexical: search_mod.Query, field_id: u16, vector: []const f32, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
+    pub fn hybridInputSearch(self: *const IndexReader, arena: Allocator, lexical: search_mod.Query, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
+        return self.hybridInputWithScratch(arena, self.gpa, lexical, field_id, input, top_k, filter, options);
+    }
+    fn hybridInputWithScratch(self: *const IndexReader, arena: Allocator, scratch_backing: Allocator, lexical: search_mod.Query, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
         var execution_scope = execution_mod.Scope{ .cancelled = options.vector_search.cancelled, .max_work = options.vector_search.max_work, .local_only = true };
         execution_scope.enter();
         defer execution_scope.leave();
@@ -531,7 +537,7 @@ pub const IndexReader = struct {
         else
             &.{};
         const vector_result: search_mod.VectorSearchResult = if (options.vector_weight > 0)
-            try self.vectorExecution().collectVectorWithScratch(arena, scratch_backing, field_id, vector, if (top_k == 0) 0 else options.vector_candidates, if (common_filter) |*p| p else null, options.vector_search)
+            try self.vectorExecution().collectInputWithScratch(arena, scratch_backing, field_id, input, if (top_k == 0) 0 else options.vector_candidates, if (common_filter) |*p| p else null, null, options.vector_search)
         else
             .{ .hits = &.{}, .stats = .{} };
         return self.fuseHybrid(arena, lexical_hits, vector_result, top_k, options, &control);
@@ -576,9 +582,12 @@ pub const IndexReader = struct {
             (options.vector_weight > 0 and options.vector_candidates < top_k)) return error.InvalidQuery;
     }
     pub fn hybridSearchPrepared(self: *const IndexReader, arena: Allocator, lexical: *const PreparedQuery, field_id: u16, vector: []const f32, top_k: usize, filter: ?*const PreparedQuery, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
-        return self.hybridPreparedWithScratch(arena, self.gpa, lexical, field_id, vector, top_k, filter, options);
+        return self.hybridInputSearchPrepared(arena, lexical, field_id, .{ .dense = vector }, top_k, filter, options);
     }
-    fn hybridPreparedWithScratch(self: *const IndexReader, arena: Allocator, scratch_backing: Allocator, lexical: *const PreparedQuery, field_id: u16, vector: []const f32, top_k: usize, filter: ?*const PreparedQuery, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
+    pub fn hybridInputSearchPrepared(self: *const IndexReader, arena: Allocator, lexical: *const PreparedQuery, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?*const PreparedQuery, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
+        return self.hybridInputPreparedWithScratch(arena, self.gpa, lexical, field_id, input, top_k, filter, options);
+    }
+    fn hybridInputPreparedWithScratch(self: *const IndexReader, arena: Allocator, scratch_backing: Allocator, lexical: *const PreparedQuery, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?*const PreparedQuery, options: search_mod.HybridOptions) !search_mod.HybridSearchResult {
         var scope = execution_mod.Scope{ .cancelled = options.vector_search.cancelled, .max_work = options.vector_search.max_work, .local_only = true };
         scope.enter();
         defer scope.leave();
@@ -594,7 +603,7 @@ pub const IndexReader = struct {
         else
             &.{};
         const vector_result: search_mod.VectorSearchResult = if (options.vector_weight > 0)
-            try self.vectorExecution().collectVectorWithScratch(arena, scratch_backing, field_id, vector, if (top_k == 0) 0 else options.vector_candidates, if (common_filter) |*p| p else null, options.vector_search)
+            try self.vectorExecution().collectInputWithScratch(arena, scratch_backing, field_id, input, if (top_k == 0) 0 else options.vector_candidates, if (common_filter) |*p| p else null, null, options.vector_search)
         else
             .{ .hits = &.{}, .stats = .{} };
         return self.fuseHybrid(arena, lexical_hits, vector_result, top_k, options, &control);
@@ -603,12 +612,18 @@ pub const IndexReader = struct {
     /// Owns results independently of reader/prepared input; budgets preparation,
     /// both candidate branches and per-segment eligibility/navigation scratch.
     pub fn knnOwned(self: *const IndexReader, allocator: Allocator, field_id: u16, vector: []const f32, top_k: usize, filter: ?search_mod.Query, options: vector_index.Options, max_bytes: usize) !vector_contract.OwnedResult {
-        return self.knnOwnedInternal(allocator, field_id, vector, top_k, filter, null, options, max_bytes);
+        return self.vectorOwnedInternal(allocator, field_id, .{ .dense = vector }, top_k, filter, null, options, max_bytes);
     }
     pub fn knnOwnedPrepared(self: *const IndexReader, allocator: Allocator, field_id: u16, vector: []const f32, top_k: usize, filter: ?*const PreparedQuery, options: vector_index.Options, max_bytes: usize) !vector_contract.OwnedResult {
-        return self.knnOwnedInternal(allocator, field_id, vector, top_k, null, filter, options, max_bytes);
+        return self.vectorOwnedInternal(allocator, field_id, .{ .dense = vector }, top_k, null, filter, options, max_bytes);
     }
-    fn knnOwnedInternal(self: *const IndexReader, allocator: Allocator, field_id: u16, vector: []const f32, top_k: usize, filter: ?search_mod.Query, prepared_filter: ?*const PreparedQuery, options: vector_index.Options, max_bytes: usize) !vector_contract.OwnedResult {
+    pub fn vectorOwned(self: *const IndexReader, allocator: Allocator, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?search_mod.Query, options: vector_index.Options, max_bytes: usize) !vector_contract.OwnedResult {
+        return self.vectorOwnedInternal(allocator, field_id, input, top_k, filter, null, options, max_bytes);
+    }
+    pub fn vectorOwnedPrepared(self: *const IndexReader, allocator: Allocator, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?*const PreparedQuery, options: vector_index.Options, max_bytes: usize) !vector_contract.OwnedResult {
+        return self.vectorOwnedInternal(allocator, field_id, input, top_k, null, filter, options, max_bytes);
+    }
+    fn vectorOwnedInternal(self: *const IndexReader, allocator: Allocator, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?search_mod.Query, prepared_filter: ?*const PreparedQuery, options: vector_index.Options, max_bytes: usize) !vector_contract.OwnedResult {
         var execution_scope = execution_mod.Scope{ .cancelled = options.cancelled, .max_work = options.max_work, .local_only = true };
         execution_scope.enter();
         defer execution_scope.leave();
@@ -622,10 +637,13 @@ pub const IndexReader = struct {
         const a = memory.allocator();
         if (prepared_filter) |f| try self.checkPrepared(f);
         const prepared = if (prepared_filter) |f| f.data().prepared else if (filter) |f| self.queryPreparation().prepareQuery(a, f) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err else null;
-        const result = self.vectorExecution().collectVectorWithScratch(a, transient.allocator(), field_id, vector, top_k, if (prepared) |*p| p else null, options) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err;
+        const result = self.vectorExecution().collectInputWithScratch(a, transient.allocator(), field_id, input, top_k, if (prepared) |*p| p else null, null, options) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err;
         return .{ .storage = storage, .hits = result.hits, .vector_stats = result.stats, .requested_bytes = @max(memory.peak_bytes, transient.peak_bytes) };
     }
     pub fn hybridOwned(self: *const IndexReader, allocator: Allocator, lexical: search_mod.Query, field_id: u16, vector: []const f32, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions, max_bytes: usize) !vector_contract.OwnedResult {
+        return self.hybridInputOwned(allocator, lexical, field_id, .{ .dense = vector }, top_k, filter, options, max_bytes);
+    }
+    pub fn hybridInputOwned(self: *const IndexReader, allocator: Allocator, lexical: search_mod.Query, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?search_mod.Query, options: search_mod.HybridOptions, max_bytes: usize) !vector_contract.OwnedResult {
         var storage = std.heap.ArenaAllocator.init(allocator);
         errdefer storage.deinit();
         var memory = query_memory.Budget{ .backing = storage.allocator(), .max_bytes = max_bytes };
@@ -633,10 +651,13 @@ pub const IndexReader = struct {
         memory.external = &transient.requested;
         defer memory.external = null;
         const a = memory.allocator();
-        const result = self.hybridWithScratch(a, transient.allocator(), lexical, field_id, vector, top_k, filter, options) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err;
+        const result = self.hybridInputWithScratch(a, transient.allocator(), lexical, field_id, input, top_k, filter, options) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err;
         return .{ .storage = storage, .hits = result.hits, .vector_stats = result.vector_stats, .requested_bytes = @max(memory.peak_bytes, transient.peak_bytes) };
     }
     pub fn hybridOwnedPrepared(self: *const IndexReader, allocator: Allocator, lexical: *const PreparedQuery, field_id: u16, vector: []const f32, top_k: usize, filter: ?*const PreparedQuery, options: search_mod.HybridOptions, max_bytes: usize) !vector_contract.OwnedResult {
+        return self.hybridInputOwnedPrepared(allocator, lexical, field_id, .{ .dense = vector }, top_k, filter, options, max_bytes);
+    }
+    pub fn hybridInputOwnedPrepared(self: *const IndexReader, allocator: Allocator, lexical: *const PreparedQuery, field_id: u16, input: vector_contract.Input, top_k: usize, filter: ?*const PreparedQuery, options: search_mod.HybridOptions, max_bytes: usize) !vector_contract.OwnedResult {
         var storage = std.heap.ArenaAllocator.init(allocator);
         errdefer storage.deinit();
         var memory = query_memory.Budget{ .backing = storage.allocator(), .max_bytes = max_bytes };
@@ -644,7 +665,7 @@ pub const IndexReader = struct {
         memory.external = &transient.requested;
         defer memory.external = null;
         const a = memory.allocator();
-        const result = self.hybridPreparedWithScratch(a, transient.allocator(), lexical, field_id, vector, top_k, filter, options) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err;
+        const result = self.hybridInputPreparedWithScratch(a, transient.allocator(), lexical, field_id, input, top_k, filter, options) catch |err| return if (memory.limited or transient.limited) error.QueryTooComplex else err;
         return .{ .storage = storage, .hits = result.hits, .vector_stats = result.vector_stats, .requested_bytes = @max(memory.peak_bytes, transient.peak_bytes) };
     }
     pub fn numDocs(self: *const IndexReader) u64 {

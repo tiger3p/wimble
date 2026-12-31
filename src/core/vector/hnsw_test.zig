@@ -340,7 +340,7 @@ test "ANN query row kernels preserve scalar8 arithmetic with packed and indirect
                 for (codes[doc], 0..) |code, dim| data[start + 8 + dim] = @bitCast(code);
             }
             var field = vr.field(0).?;
-            field.quantized = .{ .scalar8 = .{ .offsets = if (indirect) &offsets else null, .data = &data, .stride = 8 + dims } };
+            field.quantized = .{ .scalar8 = .{ .offsets = if (indirect) .fromSlice(&offsets) else null, .data = .fromSlice(&data), .stride = 8 + dims } };
             const distance = ScalarQueryDistance{ .storage = field.quantized.?.scalar8, .dimensions = field.dimensions, .metric = field.metric, .query = &query, .query_norm = prepared.squared_norm };
             for (0..docs) |doc| {
                 var dot: f64 = 0;
@@ -391,7 +391,7 @@ test "ANN binary navigation packs and zero pads the query once" {
     rows[32] = 0b00110011;
     rows[33] = 0b00000001;
     var field = vr.field(0).?;
-    field.quantized = .{ .binary = .{ .offsets = null, .data = &rows, .stride = 16 } };
+    field.quantized = .{ .binary = .{ .offsets = null, .data = .fromSlice(&rows), .stride = 16 } };
     const distance = try BinaryQueryDistance.init(a, field, &query, 0);
     defer distance.deinit(a);
     try std.testing.expectEqual(@as(i16, 9), try distance.scoreQuery(0));
@@ -767,7 +767,7 @@ test "ZS-362 HNSW f32 underflow vectors, zero-norm scalar8, short PQ book, and d
         .datatype = .float32,
         .start = 0,
         .stride = 0,
-        .quantized = .{ .product8 = .{ .offsets = null, .stride = 1, .data = &.{}, .book = &.{ 1, 2, 3 } } },
+        .quantized = .{ .product8 = .{ .offsets = null, .stride = 1, .data = .fromSlice(&.{}), .book = .fromSlice(&.{ 1, 2, 3 }) } },
     };
     const ones8: [8]f32 = @splat(1);
     try std.testing.expectError(error.CorruptFile, ProductQueryDistance.init(a, short_field, &ones8, 8.0));
@@ -880,7 +880,7 @@ test "ZS-395 rotated4 L2 ANN preserves query squared_norm for N > ef_search reca
         try rotated.encode(&rot_sink, dims, .l2, .float32, SliceRow{ .vals = values[doc * dims ..][0..dims] }, 0);
     }
     var vf = vr.field(0).?;
-    vf.quantized = .{ .rotated4 = .{ .offsets = null, .data = rot_img.items, .stride = rotated.rowBytes(dims) } };
+    vf.quantized = .{ .rotated4 = .{ .offsets = null, .data = .fromSlice(rot_img.items), .stride = rotated.rowBytes(dims) } };
     var graph_img: std.ArrayList(u8) = .empty;
     defer graph_img.deinit(a);
     var ls = formats.ListSink{ .list = &graph_img, .gpa = a };

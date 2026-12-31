@@ -13,7 +13,7 @@ import wimble
 
 def main() -> None:
     assert wimble.abi_version() == 1, wimble.abi_version()
-    assert wimble.version() == "0.2.2", wimble.version()
+    assert wimble.version() == "0.3.0", wimble.version()
 
     with tempfile.TemporaryDirectory(prefix="wimble-py-e2e-") as tmp:
         idx_dir = Path(tmp) / "idx"
@@ -27,8 +27,29 @@ def main() -> None:
                 {"name": "tags", "type": "string", "indexed": True, "stored": True, "fast": True, "multi_valued": True},
                 {"name": "embedding", "type": "vector", "dimensions": 4, "metric": "cosine", "algorithm": "hnsw"},
                 {"name": "sparse_vec", "type": "vector", "vector_kind": "sparse"},
+                {
+                    "name": "colbert",
+                    "type": "vector",
+                    "vector_kind": "multi_dense",
+                    "dimensions": 4,
+                    "metric": "cosine",
+                    "algorithm": "muvera",
+                    "quantization": "scalar8",
+                    "on_disk": True,
+                    "muvera": {
+                        "num_repetitions": 6,
+                        "simhash_projections": 3,
+                        "projection_dimensions": 4,
+                        "rescore_multiplier": 4,
+                    },
+                },
             ]
         }
+
+        mv1_flat = array.array("f", [0.95, 0.20, 0.05, 0.00, 0.85, 0.30, 0.10, 0.05])
+        mv1_2d = memoryview(mv1_flat).cast("B").cast("f", shape=(2, 4))
+        mv2_flat = array.array("f", [0.15, 0.90, 0.35, 0.00, 0.10, 0.80, 0.50, 0.10])
+        mv2_2d = memoryview(mv2_flat).cast("B").cast("f", shape=(2, 4))
 
         with wimble.Index.create(idx_dir, schema) as idx:
             added = idx.add_many(
@@ -46,6 +67,8 @@ def main() -> None:
                             "indices": array.array("I", [1, 7]),
                             "values": array.array("f", [1.5, 0.8]),
                         },
+                        # Zero-copy 2-D (rows, dim) float32 PEP 3118 memoryview!
+                        "colbert": mv1_2d,
                     },
                     {
                         "id": "2",
@@ -56,6 +79,7 @@ def main() -> None:
                         "tags": ["hnsw", "ann"],
                         "embedding": [0.88, 0.10, 0.45, 0.05],
                         "sparse_vec": {"indices": [7, 12], "values": [2.0, 0.5]},
+                        "colbert": mv2_2d,
                     },
                     {
                         "id": "3",
@@ -66,6 +90,7 @@ def main() -> None:
                         "tags": ["aggs"],
                         "embedding": [0.10, 0.95, 0.05, 0.00],
                         "sparse_vec": {"indices": [20], "values": [1.0]},
+                        "colbert": [[0.0, 0.05, 0.98, 0.02], [0.05, 0.0, 0.92, 0.25]],
                     },
                 ],
                 threads=2,
@@ -107,6 +132,19 @@ def main() -> None:
             hyb = idx.hybrid("zig OR hnsw", "embedding", array.array("f", [0.95, 0.20, 0.05, 0.00]), limit=2, rrf_k=60.0)
             assert len(hyb) == 2 and hyb[0][3]["id"] == "1", hyb
 
+            # Zero-copy 2-D float32 multi-vector MUVERA search + stored 2-D decoding + hybrid multi-vector RRF!
+            q_mv_flat = array.array("f", [0.14, 0.92, 0.34, 0.00, 0.11, 0.82, 0.48, 0.08])
+            q_mv_2d = memoryview(q_mv_flat).cast("B").cast("f", shape=(2, 4))
+            mv_hits = idx.multi_knn("colbert", q_mv_2d, limit=2, mode="ann")
+            assert len(mv_hits) == 2 and mv_hits[0][3]["id"] == "2", mv_hits
+            assert len(mv_hits[0][3]["colbert"]) == 2 and len(mv_hits[0][3]["colbert"][0]) == 4, mv_hits[0][3]["colbert"]
+
+            mv_hyb = idx.hybrid("zig", "colbert", mv1_2d, limit=2, mode="ann")
+            assert len(mv_hyb) == 2 and mv_hyb[0][3]["id"] == "1", mv_hyb
+
+            sp_hyb = idx.hybrid("zig OR hnsw", "sparse_vec", {"indices": array.array("I", [7]), "values": array.array("f", [1.0])}, limit=2)
+            assert len(sp_hyb) == 2, sp_hyb
+
             # Lock-free multi-threaded concurrent search with PreparedQuery (GIL released!)
             with wimble.Reader.open(idx_dir) as reader:
                 with reader.prepare("zig OR hnsw") as pq:
@@ -134,6 +172,7 @@ def main() -> None:
                             "tags": ["aggs", "updated"],
                             "embedding": [0.10, 0.95, 0.05, 0.00],
                             "sparse_vec": {"indices": [20], "values": [1.0]},
+                            "colbert": [[0.0, 0.05, 0.98, 0.02], [0.05, 0.0, 0.92, 0.25]],
                         },
                     )
                     assert idx.delete("id", "2") == 1
@@ -154,7 +193,9 @@ def main() -> None:
             res = reopened.search("updated", limit=5)
             assert len(res) == 1 and res[0][3]["id"] == "3", res
             sc = reopened.schema()
-            assert len(sc["fields"]) == 8, sc
+            assert len(sc["fields"]) == 9, sc
+            colbert_f = next(f for f in sc["fields"] if f["name"] == "colbert")
+            assert colbert_f["algorithm"] == "muvera" and colbert_f["on_disk"] is True, colbert_f
 
             # Unknown field must raise typed WimbleError
             try:

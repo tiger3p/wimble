@@ -126,6 +126,14 @@ fn field(h: *Hash, schema: *const schema_mod.Schema, f: schema_mod.FieldDef, id:
     number(h, f.vector_index.hnsw.ef_construction);
     number(h, f.vector_index.hnsw.visit_limit);
     number(h, f.vector_index.hnsw.seed);
+    if (f.vector_index.on_disk) boolean(h, true);
+    if (f.vector_index.algorithm == .muvera) {
+        number(h, f.vector_index.muvera.num_repetitions);
+        number(h, f.vector_index.muvera.simhash_projections);
+        number(h, f.vector_index.muvera.projection_dimensions);
+        number(h, f.vector_index.muvera.rescore_multiplier);
+        number(h, f.vector_index.muvera.seed);
+    }
     number(h, @backingInt(f.vector_kind));
     number(h, @backingInt(f.vector_datatype));
     number(h, @backingInt(f.sparse_modifier));

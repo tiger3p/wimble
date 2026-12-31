@@ -2,6 +2,8 @@
 const distance_mod = @import("hnsw_distance.zig");
 const vectors = @import("column.zig");
 const formats = @import("../storage/formats.zig");
+const io_codec = @import("../storage/io.zig");
+const checksum_mod = @import("../storage/checksum.zig");
 const directory = @import("../index/catalog/directory.zig");
 const contract = @import("search.zig");
 const config_mod = @import("config.zig");
@@ -853,10 +855,12 @@ pub const Builder = struct {
         const rows = try self.allocator.alloc(u8, try std.math.mul(usize, self.nodes.len, row_bytes));
         defer self.allocator.free(rows);
         @memset(rows, 0);
+        var row_buf: [16384]u8 = undefined;
         for (self.nodes, 0..) |node, ordinal| {
             if (!node.isPresent()) continue;
             try execution_mod.charge(field.dimensions);
-            binary.encodeStoredBytes(rows[ordinal * row_bytes ..][0..row_bytes], field.datatype, reader.rowBytes(field, @intCast(ordinal)));
+            const raw_row = try reader.readRowBytes(field, @intCast(ordinal), &row_buf);
+            binary.encodeStoredBytes(rows[ordinal * row_bytes ..][0..row_bytes], field.datatype, raw_row);
         }
         var candidates: std.ArrayList(Candidate) = .empty;
         defer candidates.deinit(self.allocator);
@@ -1043,7 +1047,7 @@ fn DenseBuildDistance(comptime scalar8_mode: bool) type {
                 copy.query_row = @alignCast(self.packed_rows[@as(usize, doc) * self.stride ..][0..self.stride]);
             }
             copy.query_factor = if (self.use_factors) self.row_factors[doc] else 0;
-            copy.query_norm = if (!scalar8_mode and self.field.metric == .cosine and !self.use_factors) self.reader.squaredNorm(self.field, doc) else 0;
+            copy.query_norm = if (!scalar8_mode and self.field.metric == .cosine and !self.use_factors) (self.reader.trySquaredNorm(self.field, doc) catch 0) else 0;
             return copy;
         }
         pub inline fn prefetch(self: Self, doc: u32) void {
@@ -1052,7 +1056,9 @@ fn DenseBuildDistance(comptime scalar8_mode: bool) type {
                 prefetchSlice(bytes, if (scalar8_mode) 640 else 768);
                 return;
             }
-            prefetchSlice(self.reader.rowBytes(self.field, doc), 128);
+            if (self.reader.source.sliceOrNull() != null) {
+                prefetchSlice(self.reader.rowBytes(self.field, doc), 128);
+            }
         }
         pub fn scoreUncharged(self: Self, doc: u32) f64 {
             if (scalar8_mode) {
@@ -1073,8 +1079,14 @@ fn DenseBuildDistance(comptime scalar8_mode: bool) type {
                 };
                 const primary: f64 = if (std.math.isFinite(fast) and @abs(fast) >= std.math.floatMin(f32))
                     @as(f64, fast)
-                else switch (self.field.metric) {
-                    inline else => |m| kernel.rawRows(m, self.reader.rowBytes(self.field, self.query_doc), self.reader.rowBytes(self.field, doc)),
+                else fallback_blk: {
+                    var qa_buf: [16384]u8 = undefined;
+                    var qb_buf: [16384]u8 = undefined;
+                    const qa = self.reader.readRowBytes(self.field, self.query_doc, &qa_buf) catch return 0;
+                    const qb = self.reader.readRowBytes(self.field, doc, &qb_buf) catch return 0;
+                    break :fallback_blk switch (self.field.metric) {
+                        inline else => |m| kernel.rawRows(m, qa, qb),
+                    };
                 };
                 return switch (self.field.metric) {
                     .dot => primary,
@@ -1084,13 +1096,15 @@ fn DenseBuildDistance(comptime scalar8_mode: bool) type {
                         break :blk if (std.math.isFinite(scaled))
                             std.math.clamp(scaled, -1, 1)
                         else
-                            kernel.cosineScore(primary, self.reader.squaredNorm(self.field, self.query_doc), self.reader.squaredNorm(self.field, doc));
-                    } else kernel.cosineScore(primary, self.query_norm, self.reader.squaredNorm(self.field, doc)),
+                            kernel.cosineScore(primary, self.reader.trySquaredNorm(self.field, self.query_doc) catch 0, self.reader.trySquaredNorm(self.field, doc) catch 0);
+                    } else kernel.cosineScore(primary, self.query_norm, self.reader.trySquaredNorm(self.field, doc) catch 0),
                 };
             }
-            const qa = self.reader.rowBytes(self.field, self.query_doc);
-            const qb = self.reader.rowBytes(self.field, doc);
-            const qnorm = if (self.field.metric == .cosine) (if (scalar8_mode) self.reader.squaredNorm(self.field, self.query_doc) else self.query_norm) else 0;
+            var qa_buf: [16384]u8 = undefined;
+            var qb_buf: [16384]u8 = undefined;
+            const qa = self.reader.readRowBytes(self.field, self.query_doc, &qa_buf) catch return 0;
+            const qb = self.reader.readRowBytes(self.field, doc, &qb_buf) catch return 0;
+            const qnorm = if (self.field.metric == .cosine) (if (scalar8_mode) (self.reader.trySquaredNorm(self.field, self.query_doc) catch 0) else self.query_norm) else 0;
             const primary: f64 = switch (self.field.datatype) {
                 .float32 => blk: {
                     if (scalar8_mode) break :blk switch (self.field.metric) {
@@ -1113,7 +1127,7 @@ fn DenseBuildDistance(comptime scalar8_mode: bool) type {
             return switch (self.field.metric) {
                 .dot => primary,
                 .l2, .manhattan => -primary,
-                .cosine => kernel.cosineScore(primary, qnorm, self.reader.squaredNorm(self.field, doc)),
+                .cosine => kernel.cosineScore(primary, qnorm, self.reader.trySquaredNorm(self.field, doc) catch 0),
             };
         }
         pub fn score(self: Self, doc: u32) !f64 {
@@ -1157,6 +1171,7 @@ pub fn DenseBuildSource(comptime scalar8_mode: bool) type {
             }
             errdefer if (row_factors.len > 0) a.free(row_factors);
 
+            var row_buf: [16384]u8 = undefined;
             const dims = field.dimensions;
             for (0..reader.num_docs) |doc_idx| {
                 const doc: u32 = @intCast(doc_idx);
@@ -1165,7 +1180,7 @@ pub fn DenseBuildSource(comptime scalar8_mode: bool) type {
                     @memset(dst, 0);
                     continue;
                 }
-                const src_bytes = reader.rowBytes(field, doc);
+                const src_bytes = try reader.readRowBytes(field, doc, &row_buf);
                 if (scalar8_mode) {
                     if (scalar8.quantizeRawF32(dst[0..dims], src_bytes)) |q| {
                         if (dims < stride) @memset(dst[dims..stride], 0);
@@ -1183,7 +1198,7 @@ pub fn DenseBuildSource(comptime scalar8_mode: bool) type {
                     }
                     if (dims < stride) @memset(dst[dims..stride], 0);
                     if (use_factors) {
-                        const sq = reader.squaredNorm(field, doc);
+                        const sq = try reader.trySquaredNorm(field, doc);
                         const inv = 1.0 / @sqrt(sq);
                         if (std.math.isFinite(inv) and inv > 0) row_factors[doc_idx] = inv else use_factors = false;
                     }
@@ -1218,7 +1233,7 @@ pub fn DenseBuildSource(comptime scalar8_mode: bool) type {
                 .query_doc = doc,
                 .query_row = if (self.packed_rows.len > 0) @alignCast(self.packed_rows[@as(usize, doc) * self.stride ..][0..self.stride]) else &.{},
                 .query_factor = if (self.use_factors) self.row_factors[doc] else 0,
-                .query_norm = if (!scalar8_mode and self.field.metric == .cosine and !self.use_factors) self.reader.squaredNorm(self.field, doc) else 0,
+                .query_norm = if (!scalar8_mode and self.field.metric == .cosine and !self.use_factors) (self.reader.trySquaredNorm(self.field, doc) catch 0) else 0,
             };
         }
     };
@@ -1349,58 +1364,137 @@ pub fn writeScored(a: A, sink: *formats.Sink, fid: u16, dimensions: u16, metric:
 }
 
 pub const Reader = struct {
-    image: []const u8,
+    pub const neighbor_scratch_bytes: usize = 1312;
+    source: io_codec.ByteSource,
     num_docs: u32,
     num_fields: u16,
-    pub const Field = struct { fid: u16, dimensions: u16, metric: vectors.Metric, domain: Domain, binary_shortcuts: bool, payload_count: u8, payload_ids_start: usize, entry_start: usize, m: u8, top_level: u8, count: u32, entry: u32, start: usize, end: usize };
+    crc32: u32 = 0,
+    pub const Field = struct { fid: u16, dimensions: u16, metric: vectors.Metric, domain: Domain, binary_shortcuts: bool, payload_count: u8, payload_ids_start: u64, entry_start: u64, m: u8, top_level: u8, count: u32, entry: u32, start: u64, end: u64 };
+
+    const SeqWindow = struct {
+        source: io_codec.ByteSource,
+        limit: u64,
+        pos: u64,
+        base: u64 = 0,
+        len: usize = 0,
+        buf: [16384]u8 = undefined,
+
+        fn ensure(self: *SeqWindow, need: usize) ![]const u8 {
+            if (need > self.limit -| self.pos) return error.CorruptFile;
+            if (self.source.sliceOrNull()) |image| {
+                const start: usize = @intCast(self.pos);
+                return image[start .. start + need];
+            }
+            if (self.pos < self.base or self.pos + need > self.base + self.len) {
+                self.base = self.pos;
+                const want: usize = @intCast(@min(@as(u64, self.buf.len), self.limit - self.pos));
+                if (want < need) return error.CorruptFile;
+                try self.source.readExact(self.base, self.buf[0..want]);
+                self.len = want;
+            }
+            const rel: usize = @intCast(self.pos - self.base);
+            return self.buf[rel .. rel + need];
+        }
+
+        fn byte(self: *SeqWindow) !u8 {
+            const s = try self.ensure(1);
+            self.pos += 1;
+            return s[0];
+        }
+
+        fn bytes(self: *SeqWindow, n: usize) ![]const u8 {
+            const s = try self.ensure(n);
+            self.pos += n;
+            return s;
+        }
+    };
+
     pub fn init(image: []const u8) !Reader {
-        _ = try formats.verifyHeader(image, magic);
-        if (image.len < 18) return error.CorruptFile;
-        if (formats.getU16(image, 6) != graph_version) return error.CorruptFile;
-        const end = image.len - 4;
-        if (std.hash.crc.@"CRC-32/ISO-HDLC".hash(image[0..end]) != formats.getU32(image, end)) return error.CorruptFile;
-        const self = Reader{ .image = image, .num_docs = formats.getU32(image, 8), .num_fields = formats.getU16(image, 12) };
-        var offset: usize = 14;
+        return initSource(.fromSlice(image));
+    }
+
+    pub fn integrityReceipt(self: Reader) ?checksum_mod.Receipt {
+        if (self.source.len() < 18) return null;
+        return .{ .size = self.source.len(), .crc32 = self.crc32 };
+    }
+
+    pub fn initSource(source: io_codec.ByteSource) !Reader {
+        const total = source.len();
+        if (total < 18) return error.CorruptFile;
+        var hdr: [14]u8 = undefined;
+        try source.readExact(0, &hdr);
+        _ = try formats.verifyHeader(hdr[0..6], magic);
+        if (formats.getU16(&hdr, 6) != graph_version) return error.CorruptFile;
+        const end = total - 4;
+        const body_crc = try source.crc32Range(0, end);
+        var foot: [4]u8 = undefined;
+        try source.readExact(end, &foot);
+        if (body_crc != formats.getU32(&foot, 0)) return error.CorruptFile;
+        const self = Reader{
+            .source = source,
+            .num_docs = formats.getU32(&hdr, 8),
+            .num_fields = formats.getU16(&hdr, 12),
+            .crc32 = checksum_mod.Crc32.extend(body_crc, &foot),
+        };
+        var offset: u64 = 14;
         var previous: ?u16 = null;
         for (0..self.num_fields) |_| {
             if (offset > end or end - offset < 36) return error.CorruptFile;
             const f = try self.decodeField(offset);
-            if (f.end > end or f.start > f.end or f.end - f.start < @as(usize, self.num_docs) * 8) return error.CorruptFile;
+            if (f.end > end or f.start > f.end or f.end - f.start < @as(u64, self.num_docs) * 8) return error.CorruptFile;
             for (0..f.payload_count) |i| {
-                if (i > 0 and formats.getU16(image, f.payload_ids_start + (i - 1) * 2) >= formats.getU16(image, f.payload_ids_start + i * 2)) return error.CorruptFile;
+                if (i > 0 and (try source.readU16(f.payload_ids_start + (i - 1) * 2)) >= (try source.readU16(f.payload_ids_start + i * 2))) return error.CorruptFile;
             }
             if (previous) |prior| if (f.fid <= prior) return error.CorruptFile;
             previous = f.fid;
-            var cursor = f.start + @as(usize, self.num_docs) * 8;
+            var offset_win = SeqWindow{ .source = source, .limit = f.start + @as(u64, self.num_docs) * 8, .pos = f.start };
+            var node_win = SeqWindow{ .source = source, .limit = f.entry_start, .pos = f.start + @as(u64, self.num_docs) * 8 };
             var count: u32 = 0;
             var observed_top: u8 = 0;
+            var prior_present: ?u32 = null;
+            var prev_l0_buf: [260]u32 = undefined;
+            var prev_l0_len: usize = 0;
             for (0..self.num_docs) |ordinal| {
-                const pos = formats.getU64(image, f.start + ordinal * 8);
+                const pos = formats.getU64(try offset_win.bytes(8), 0);
                 if (pos == absent) continue;
-                if (pos != cursor - f.start or cursor >= f.entry_start) return error.CorruptFile;
-                const node_level = image[cursor];
-                cursor += 1;
+                if (pos != node_win.pos - f.start or node_win.pos >= f.entry_start) return error.CorruptFile;
+                const doc: u32 = @intCast(ordinal);
+                const node_level = try node_win.byte();
                 if (node_level > max_level) return error.CorruptFile;
                 observed_top = @max(observed_top, node_level);
                 count += 1;
+                if (prior_present != null and std.mem.indexOfScalar(u32, prev_l0_buf[0..prev_l0_len], doc) == null) return error.CorruptFile;
+                var saw_prior_in_cur_l0 = prior_present == null;
                 var l0_filtered_bloom: [4]u64 = @splat(0);
                 var l0_filtered_buf: [260]u32 = undefined;
                 var l0_filtered_count: usize = 0;
+                var cur_l0_buf: [260]u32 = undefined;
+                var cur_l0_len: usize = 0;
                 for (0..@as(usize, node_level) + 1) |l| {
-                    if (cursor > f.entry_start) return error.CorruptFile;
-                    if (f.entry_start - cursor < 3) return error.CorruptFile;
-                    const counts = try decodeDegree(image[cursor], image[cursor + 1], image[cursor + 2]);
-                    cursor += 3;
+                    if (node_win.pos > f.entry_start or f.entry_start - node_win.pos < 3) return error.CorruptFile;
+                    const deg_bytes = try node_win.bytes(3);
+                    const counts = try decodeDegree(deg_bytes[0], deg_bytes[1], deg_bytes[2]);
                     const navigation_cap: usize = if (l == 0) @as(usize, f.m) * 2 else f.m;
                     const filtered_cap = navigation_cap + @as(usize, if (l == 0 and f.binary_shortcuts) f.m else 0);
                     const total_cap = filtered_cap + @as(usize, if (l == 0) 2 else 0);
                     const invalid_partition = if (l == 0) counts.total - counts.filtered > 2 else counts.navigation != counts.total or counts.filtered != counts.total;
-                    if (invalid_partition or counts.navigation > navigation_cap or counts.filtered > filtered_cap or (!f.binary_shortcuts and counts.filtered != counts.navigation) or counts.total > total_cap or counts.total > (f.entry_start - cursor) / 4) return error.CorruptFile;
+                    if (invalid_partition or counts.navigation > navigation_cap or counts.filtered > filtered_cap or (!f.binary_shortcuts and counts.filtered != counts.navigation) or counts.total > total_cap or counts.total > (f.entry_start - node_win.pos) / 4) return error.CorruptFile;
+                    const nb_bytes = try node_win.bytes(@as(usize, counts.total) * 4);
                     var bloom: [4]u64 = @splat(0);
                     var seen_buf: [260]u32 = undefined;
                     for (0..counts.total) |i| {
-                        const neighbor = formats.getU32(image, cursor + i * 4);
+                        const neighbor = formats.getU32(nb_bytes, i * 4);
                         if (neighbor >= self.num_docs or neighbor == ordinal) return error.CorruptFile;
+                        if (l == 0) {
+                            if ((try source.readU64(f.start + @as(u64, neighbor) * 8)) == absent) return error.CorruptFile;
+                            if (prior_present) |p| if (neighbor == p) {
+                                saw_prior_in_cur_l0 = true;
+                            };
+                            cur_l0_buf[i] = neighbor;
+                        } else {
+                            const nb_lvl = (try self.tryLevel(f, neighbor)) orelse return error.CorruptFile;
+                            if (nb_lvl < l) return error.CorruptFile;
+                        }
                         const bw = (neighbor >> 6) & 3;
                         const bit_m: u64 = @as(u64, 1) << @as(u6, @intCast(neighbor & 63));
                         if ((bloom[bw] & bit_m) != 0) {
@@ -1414,19 +1508,26 @@ pub const Reader = struct {
                             l0_filtered_buf[i] = neighbor;
                         }
                     }
-                    if (l == 0) l0_filtered_count = counts.filtered;
-                    cursor += @as(usize, counts.total) * 4;
+                    if (l == 0) {
+                        l0_filtered_count = counts.filtered;
+                        cur_l0_len = counts.total;
+                    }
                 }
+                if (!saw_prior_in_cur_l0) return error.CorruptFile;
+                @memcpy(prev_l0_buf[0..cur_l0_len], cur_l0_buf[0..cur_l0_len]);
+                prev_l0_len = cur_l0_len;
+                prior_present = doc;
+
                 for (0..f.payload_count) |_| {
-                    if (cursor >= f.entry_start) return error.CorruptFile;
-                    const link_count = image[cursor];
-                    cursor += 1;
-                    if (link_count > @as(usize, f.m) * 2 + 4 or link_count > (f.entry_start - cursor) / 4) return error.CorruptFile;
+                    if (node_win.pos >= f.entry_start) return error.CorruptFile;
+                    const link_count = try node_win.byte();
+                    if (link_count > @as(usize, f.m) * 2 + 4 or link_count > (f.entry_start - node_win.pos) / 4) return error.CorruptFile;
+                    const p_bytes = try node_win.bytes(@as(usize, link_count) * 4);
                     var pbloom: [4]u64 = @splat(0);
                     var pseen_buf: [260]u32 = undefined;
                     for (0..link_count) |i| {
-                        const neighbor = formats.getU32(image, cursor + i * 4);
-                        if (neighbor >= self.num_docs or neighbor == ordinal or formats.getU64(image, f.start + @as(usize, neighbor) * 8) == absent) return error.CorruptFile;
+                        const neighbor = formats.getU32(p_bytes, i * 4);
+                        if (neighbor >= self.num_docs or neighbor == ordinal or (try source.readU64(f.start + @as(u64, neighbor) * 8)) == absent) return error.CorruptFile;
                         const bw = (neighbor >> 6) & 3;
                         const bit_m: u64 = @as(u64, 1) << @as(u6, @intCast(neighbor & 63));
                         if ((l0_filtered_bloom[bw] & bit_m) != 0) {
@@ -1439,77 +1540,77 @@ pub const Reader = struct {
                         }
                         pseen_buf[i] = neighbor;
                     }
-                    cursor += @as(usize, link_count) * 4;
                 }
             }
-            if (cursor != f.entry_start) return error.CorruptFile;
+            if (node_win.pos != f.entry_start) return error.CorruptFile;
+            var entry_win = SeqWindow{ .source = source, .limit = f.end, .pos = f.entry_start };
             var last_level: ?u8 = null;
             var last_doc: u32 = 0;
-            for (0..f.count) |i| {
-                const doc = formats.getU32(image, f.entry_start + i * 4);
-                const node_level = self.level(f, doc) orelse return error.CorruptFile;
+            for (0..f.count) |_| {
+                const doc = formats.getU32(try entry_win.bytes(4), 0);
+                const node_level = (try self.tryLevel(f, doc)) orelse return error.CorruptFile;
                 if (last_level) |prior| {
                     if (node_level > prior or (node_level == prior and doc <= last_doc)) return error.CorruptFile;
                 }
                 last_level = node_level;
                 last_doc = doc;
             }
-            cursor = f.entry_start + @as(usize, f.count) * 4;
-            if (cursor != f.end or count != f.count or observed_top != f.top_level) return error.CorruptFile;
+            if (entry_win.pos != f.end or count != f.count or observed_top != f.top_level) return error.CorruptFile;
             if (count == 0) {
                 if (f.entry != no_doc) return error.CorruptFile;
             } else {
-                if (f.entry >= self.num_docs or self.level(f, f.entry) != f.top_level) return error.CorruptFile;
-                var prior: ?u32 = null;
-                for (0..self.num_docs) |ordinal| {
-                    const doc: u32 = @intCast(ordinal);
-                    const node_level = self.level(f, doc) orelse continue;
-                    for (0..@as(usize, node_level) + 1) |l| {
-                        var it = self.allNeighbors(f, doc, @intCast(l));
-                        while (it.next()) |neighbor| if ((self.level(f, neighbor) orelse return error.CorruptFile) < l) return error.CorruptFile;
-                    }
-                    if (prior) |p| {
-                        if (!self.hasEdge(f, doc, p) or !self.hasEdge(f, p, doc)) return error.CorruptFile;
-                    }
-                    prior = doc;
-                }
+                if (f.entry >= self.num_docs or (try self.tryLevel(f, f.entry)) != f.top_level) return error.CorruptFile;
             }
             offset = f.end;
         }
         if (offset != end) return error.CorruptFile;
         return self;
     }
-    fn decodeField(self: Reader, offset: usize) !Field {
-        const image = self.image;
-        const dimensions = formats.getU16(image, offset + 2);
-        const m = image[offset + 5];
-        const top = image[offset + 6];
-        const payload_count = image[offset + 9];
-        if (dimensions == 0 or dimensions > 4096 or image[offset + 4] > @backingInt(vectors.Metric.manhattan) or m < 2 or m > 64 or top > max_level or image[offset + 7] > @backingInt(Domain.multi_document) or image[offset + 8] > 1 or (image[offset + 8] == 1 and image[offset + 7] != @backingInt(Domain.dense)) or (payload_count != 0 and image[offset + 8] == 0) or formats.getU16(image, offset + 10) < m) return error.CorruptFile;
+    fn decodeField(self: Reader, offset: u64) !Field {
+        const total = self.source.len();
+        if (offset > total or total - offset < 36) return error.CorruptFile;
+        var fhdr: [36]u8 = undefined;
+        try self.source.readExact(offset, &fhdr);
+        const dimensions = formats.getU16(&fhdr, 2);
+        const m = fhdr[5];
+        const top = fhdr[6];
+        const payload_count = fhdr[9];
+        if (dimensions == 0 or dimensions > 4096 or fhdr[4] > @backingInt(vectors.Metric.manhattan) or m < 2 or m > 64 or top > max_level or fhdr[7] > @backingInt(Domain.multi_document) or fhdr[8] > 1 or (fhdr[8] == 1 and fhdr[7] != @backingInt(Domain.dense)) or (payload_count != 0 and fhdr[8] == 0) or formats.getU16(&fhdr, 10) < m) return error.CorruptFile;
         const payload_ids_start = offset + 36;
-        const start = payload_ids_start + @as(usize, payload_count) * 2;
-        if (start > self.image.len) return error.CorruptFile;
-        const size = formats.getU64(image, offset + 20);
-        if (size > self.image.len - start) return error.CorruptFile;
-        const node_bytes = formats.getU64(image, offset + 28);
-        const count = formats.getU32(image, offset + 12);
+        const start = payload_ids_start + @as(u64, payload_count) * 2;
+        if (start > total) return error.CorruptFile;
+        const size = formats.getU64(&fhdr, 20);
+        if (size > total - start) return error.CorruptFile;
+        const node_bytes = formats.getU64(&fhdr, 28);
+        const count = formats.getU32(&fhdr, 12);
         if (count > self.num_docs or node_bytes > size or @as(u64, count) * 4 > size - node_bytes) return error.CorruptFile;
         if (node_bytes + @as(u64, count) * 4 != size) return error.CorruptFile;
-        return .{ .fid = formats.getU16(image, offset), .dimensions = dimensions, .metric = @fromBackingInt(@intCast(image[offset + 4])), .domain = @fromBackingInt(@intCast(image[offset + 7])), .binary_shortcuts = image[offset + 8] == 1, .payload_count = payload_count, .payload_ids_start = payload_ids_start, .entry_start = start + @as(usize, @intCast(node_bytes)), .m = m, .top_level = top, .count = count, .entry = formats.getU32(image, offset + 16), .start = start, .end = start + @as(usize, @intCast(size)) };
+        return .{ .fid = formats.getU16(&fhdr, 0), .dimensions = dimensions, .metric = @fromBackingInt(@intCast(fhdr[4])), .domain = @fromBackingInt(@intCast(fhdr[7])), .binary_shortcuts = fhdr[8] == 1, .payload_count = payload_count, .payload_ids_start = payload_ids_start, .entry_start = start + node_bytes, .m = m, .top_level = top, .count = count, .entry = formats.getU32(&fhdr, 16), .start = start, .end = start + size };
     }
     pub fn field(self: Reader, fid: u16) ?Field {
-        var offset: usize = 14;
+        var offset: u64 = 14;
         for (0..self.num_fields) |_| {
-            const f = self.decodeField(offset) catch unreachable;
+            const f = self.decodeField(offset) catch return null;
             if (f.fid == fid) return f;
             offset = f.end;
         }
         return null;
     }
+    fn tryLevel(self: Reader, f: Field, doc: u32) !?u8 {
+        if (doc >= self.num_docs) return error.CorruptFile;
+        const offset = try self.source.readU64(f.start + @as(u64, doc) * 8);
+        if (offset == absent) return null;
+        if (offset >= f.entry_start - f.start) return error.CorruptFile;
+        var b: [1]u8 = undefined;
+        try self.source.readExact(f.start + offset, &b);
+        if (b[0] > max_level) return error.CorruptFile;
+        return b[0];
+    }
     pub fn level(self: Reader, f: Field, doc: u32) ?u8 {
-        if (doc >= self.num_docs) return null;
-        const offset = formats.getU64(self.image, f.start + @as(usize, doc) * 8);
-        return if (offset == absent) null else self.image[f.start + @as(usize, @intCast(offset))];
+        return (self.tryLevel(f, doc) catch null) orelse null;
+    }
+    pub inline fn entryDoc(self: Reader, f: Field, ordinal: usize) !u32 {
+        return self.source.readU32(f.entry_start + @as(u64, ordinal) * 4);
     }
     pub const Neighbors = struct {
         bytes: []const u8,
@@ -1531,72 +1632,163 @@ pub const Reader = struct {
         if (counts.navigation > counts.filtered or counts.filtered > counts.total) return error.CorruptFile;
         return counts;
     }
-    fn neighborsBounded(self: Reader, f: Field, doc: u32, layer_id: u8, bound: enum { base, filtered, all }) Neighbors {
-        const relative = formats.getU64(self.image, f.start + @as(usize, doc) * 8);
-        var offset = f.start + @as(usize, @intCast(relative)) + 1;
-        for (0..layer_id) |_| {
-            const size = decodeDegree(self.image[offset], self.image[offset + 1], self.image[offset + 2]) catch unreachable;
-            offset += 3 + @as(usize, size.total) * 4;
+    const NeighborBound = enum { base, filtered, all };
+    fn neighborsBoundedScratch(self: Reader, f: Field, doc: u32, layer_id: u8, bound: NeighborBound, scratch: *[neighbor_scratch_bytes]u8) !Neighbors {
+        if (self.source.sliceOrNull()) |image| {
+            const f_start: usize = @intCast(f.start);
+            const relative = formats.getU64(image, f_start + @as(usize, doc) * 8);
+            var offset = f_start + @as(usize, @intCast(relative)) + 1;
+            for (0..layer_id) |_| {
+                const size = try decodeDegree(image[offset], image[offset + 1], image[offset + 2]);
+                offset += 3 + @as(usize, size.total) * 4;
+            }
+            const counts = try decodeDegree(image[offset], image[offset + 1], image[offset + 2]);
+            const size = switch (bound) {
+                .base => counts.navigation,
+                .filtered => counts.filtered,
+                .all => counts.total,
+            };
+            return .{ .bytes = image[offset + 3 .. offset + 3 + @as(usize, size) * 4] };
         }
-        const counts = decodeDegree(self.image[offset], self.image[offset + 1], self.image[offset + 2]) catch unreachable;
-        const size = switch (bound) {
+        const relative = try self.source.readU64(f.start + @as(u64, doc) * 8);
+        var offset = f.start + relative + 1;
+        if (layer_id == 0) {
+            const max_l0 = @as(usize, f.m) * (if (f.binary_shortcuts) @as(usize, 3) else 2) + 2;
+            const want: usize = @intCast(@min(@as(u64, 3 + max_l0 * 4), f.entry_start -| offset));
+            if (want < 3) return error.CorruptFile;
+            var tmp: [3 + 194 * 4]u8 = undefined;
+            try self.source.readExact(offset, tmp[0..want]);
+            const counts = try decodeDegree(tmp[0], tmp[1], tmp[2]);
+            const size: usize = switch (bound) {
+                .base => counts.navigation,
+                .filtered => counts.filtered,
+                .all => counts.total,
+            };
+            const byte_len = size * 4;
+            if (3 + byte_len > want or byte_len > scratch.len) return error.CorruptFile;
+            @memcpy(scratch[0..byte_len], tmp[3 .. 3 + byte_len]);
+            return .{ .bytes = scratch[0..byte_len] };
+        }
+        for (0..layer_id) |_| {
+            var deg: [3]u8 = undefined;
+            try self.source.readExact(offset, &deg);
+            const size = try decodeDegree(deg[0], deg[1], deg[2]);
+            offset += 3 + @as(u64, size.total) * 4;
+        }
+        var deg: [3]u8 = undefined;
+        try self.source.readExact(offset, &deg);
+        const counts = try decodeDegree(deg[0], deg[1], deg[2]);
+        const size: usize = switch (bound) {
             .base => counts.navigation,
             .filtered => counts.filtered,
             .all => counts.total,
         };
-        return .{ .bytes = self.image[offset + 3 .. offset + 3 + @as(usize, size) * 4] };
+        const byte_len = size * 4;
+        if (byte_len > scratch.len) return error.CorruptFile;
+        try self.source.readExact(offset + 3, scratch[0..byte_len]);
+        return .{ .bytes = scratch[0..byte_len] };
+    }
+    pub inline fn neighborsScratch(self: Reader, f: Field, doc: u32, layer_id: u8, scratch: *[neighbor_scratch_bytes]u8) !Neighbors {
+        return self.neighborsBoundedScratch(f, doc, layer_id, .base, scratch);
+    }
+    pub inline fn filteredNeighborsScratch(self: Reader, f: Field, doc: u32, layer_id: u8, scratch: *[neighbor_scratch_bytes]u8) !Neighbors {
+        return self.neighborsBoundedScratch(f, doc, layer_id, .filtered, scratch);
     }
     pub fn neighbors(self: Reader, f: Field, doc: u32, layer_id: u8) Neighbors {
-        return self.neighborsBounded(f, doc, layer_id, .base);
+        std.debug.assert(self.source.sliceOrNull() != null);
+        var unused: [neighbor_scratch_bytes]u8 = undefined;
+        return self.neighborsBoundedScratch(f, doc, layer_id, .base, &unused) catch .{ .bytes = &.{} };
     }
     pub fn filteredNeighbors(self: Reader, f: Field, doc: u32, layer_id: u8) Neighbors {
-        return self.neighborsBounded(f, doc, layer_id, .filtered);
+        std.debug.assert(self.source.sliceOrNull() != null);
+        var unused: [neighbor_scratch_bytes]u8 = undefined;
+        return self.neighborsBoundedScratch(f, doc, layer_id, .filtered, &unused) catch .{ .bytes = &.{} };
     }
     pub fn hasPayloadField(self: Reader, f: Field, fid: u16) bool {
-        for (0..f.payload_count) |i| if (formats.getU16(self.image, f.payload_ids_start + i * 2) == fid) return true;
-        return false;
-    }
-    pub fn payloadNeighbors(self: Reader, f: Field, doc: u32, fid: u16) Neighbors {
-        // One walk collects the level-0 filtered slice and the payload slice;
-        // re-parsing the whole node per popped candidate doubled the cost.
-        var result = Neighbors{ .bytes = &.{} };
-        const relative = formats.getU64(self.image, f.start + @as(usize, doc) * 8);
-        var cursor = f.start + @as(usize, @intCast(relative)) + 1;
-        const node_level = self.image[cursor - 1];
-        const counts = decodeDegree(self.image[cursor], self.image[cursor + 1], self.image[cursor + 2]) catch unreachable;
-        result.bytes = self.image[cursor + 3 .. cursor + 3 + @as(usize, counts.filtered) * 4];
-        cursor += 3 + @as(usize, counts.total) * 4;
-        for (1..@as(usize, node_level) + 1) |_| {
-            const upper = decodeDegree(self.image[cursor], self.image[cursor + 1], self.image[cursor + 2]) catch unreachable;
-            cursor += 3 + @as(usize, upper.total) * 4;
+        if (self.source.sliceOrNull()) |image| {
+            const pstart: usize = @intCast(f.payload_ids_start);
+            for (0..f.payload_count) |i| if (formats.getU16(image, pstart + i * 2) == fid) return true;
+            return false;
         }
         for (0..f.payload_count) |i| {
-            const count = self.image[cursor];
+            if ((self.source.readU16(f.payload_ids_start + @as(u64, i) * 2) catch return false) == fid) return true;
+        }
+        return false;
+    }
+    pub fn payloadNeighborsScratch(self: Reader, f: Field, doc: u32, fid: u16, scratch: *[neighbor_scratch_bytes]u8) !Neighbors {
+        // One walk collects the level-0 filtered slice and the payload slice;
+        // re-parsing the whole node per popped candidate doubled the cost.
+        if (self.source.sliceOrNull()) |image| {
+            var result = Neighbors{ .bytes = &.{} };
+            const f_start: usize = @intCast(f.start);
+            const p_start: usize = @intCast(f.payload_ids_start);
+            const relative = formats.getU64(image, f_start + @as(usize, doc) * 8);
+            var cursor = f_start + @as(usize, @intCast(relative)) + 1;
+            const node_level = image[cursor - 1];
+            const counts = try decodeDegree(image[cursor], image[cursor + 1], image[cursor + 2]);
+            result.bytes = image[cursor + 3 .. cursor + 3 + @as(usize, counts.filtered) * 4];
+            cursor += 3 + @as(usize, counts.total) * 4;
+            for (1..@as(usize, node_level) + 1) |_| {
+                const upper = try decodeDegree(image[cursor], image[cursor + 1], image[cursor + 2]);
+                cursor += 3 + @as(usize, upper.total) * 4;
+            }
+            for (0..f.payload_count) |i| {
+                const count = image[cursor];
+                cursor += 1;
+                if (formats.getU16(image, p_start + i * 2) == fid) {
+                    result.extra = image[cursor .. cursor + @as(usize, count) * 4];
+                    return result;
+                }
+                cursor += @as(usize, count) * 4;
+            }
+            return result;
+        }
+        const relative = try self.source.readU64(f.start + @as(u64, doc) * 8);
+        var cursor = f.start + relative;
+        var head: [4]u8 = undefined;
+        try self.source.readExact(cursor, &head);
+        const node_level = head[0];
+        const counts = try decodeDegree(head[1], head[2], head[3]);
+        const l0_bytes = @as(usize, counts.filtered) * 4;
+        if (l0_bytes > scratch.len) return error.CorruptFile;
+        try self.source.readExact(cursor + 4, scratch[0..l0_bytes]);
+        var result = Neighbors{ .bytes = scratch[0..l0_bytes] };
+        cursor += 4 + @as(u64, counts.total) * 4;
+        for (1..@as(usize, node_level) + 1) |_| {
+            var deg: [3]u8 = undefined;
+            try self.source.readExact(cursor, &deg);
+            const upper = try decodeDegree(deg[0], deg[1], deg[2]);
+            cursor += 3 + @as(u64, upper.total) * 4;
+        }
+        for (0..f.payload_count) |i| {
+            var cnt_b: [1]u8 = undefined;
+            try self.source.readExact(cursor, &cnt_b);
             cursor += 1;
-            if (formats.getU16(self.image, f.payload_ids_start + i * 2) == fid) {
-                result.extra = self.image[cursor .. cursor + @as(usize, count) * 4];
+            const count: usize = cnt_b[0];
+            if ((try self.source.readU16(f.payload_ids_start + @as(u64, i) * 2)) == fid) {
+                const extra_bytes = count * 4;
+                if (l0_bytes + extra_bytes > scratch.len) return error.CorruptFile;
+                try self.source.readExact(cursor, scratch[l0_bytes .. l0_bytes + extra_bytes]);
+                result.extra = scratch[l0_bytes .. l0_bytes + extra_bytes];
                 return result;
             }
-            cursor += @as(usize, count) * 4;
+            cursor += @as(u64, count) * 4;
         }
         return result;
     }
-    fn allNeighbors(self: Reader, f: Field, doc: u32, layer_id: u8) Neighbors {
-        return self.neighborsBounded(f, doc, layer_id, .all);
-    }
-    fn hasEdge(self: Reader, f: Field, from: u32, to: u32) bool {
-        var it = self.allNeighbors(f, from, 0);
-        while (it.next()) |doc| if (doc == to) return true;
-        return false;
+    pub fn payloadNeighbors(self: Reader, f: Field, doc: u32, fid: u16) Neighbors {
+        std.debug.assert(self.source.sliceOrNull() != null);
+        var unused: [neighbor_scratch_bytes]u8 = undefined;
+        return self.payloadNeighborsScratch(f, doc, fid, &unused) catch .{ .bytes = &.{} };
     }
     pub fn validateVectorSubset(self: Reader, vr: vectors.Reader) !void {
         if (self.num_docs != vr.num_docs or self.num_fields > vr.num_fields) return error.CorruptFile;
-        var offset: usize = 14;
+        var offset: u64 = 14;
         for (0..self.num_fields) |_| {
             const f = try self.decodeField(offset);
             const vf = vr.field(f.fid) orelse return error.CorruptFile;
             if (f.domain != .dense or f.dimensions != vf.dimensions or f.metric != vf.metric) return error.CorruptFile;
-            for (0..self.num_docs) |doc| if ((self.level(f, @intCast(doc)) != null) != vr.present(vf, @intCast(doc))) return error.CorruptFile;
+            for (0..self.num_docs) |doc| if (((try self.tryLevel(f, @intCast(doc))) != null) != vr.present(vf, @intCast(doc))) return error.CorruptFile;
             offset = f.end;
         }
     }
@@ -1604,7 +1796,7 @@ pub const Reader = struct {
         if (self.num_docs != docs or self.num_fields != 1) return error.CorruptFile;
         const f = self.field(fid) orelse return error.CorruptFile;
         if (f.domain != .multi_document or f.dimensions != dimensions or f.metric != metric) return error.CorruptFile;
-        for (0..docs) |doc| if ((self.level(f, @intCast(doc)) != null) != source.present(@intCast(doc))) return error.CorruptFile;
+        for (0..docs) |doc| if (((try self.tryLevel(f, @intCast(doc))) != null) != source.present(@intCast(doc))) return error.CorruptFile;
     }
 };
 const DenseSeen = struct {
@@ -1788,6 +1980,7 @@ inline fn admitCandidate(state: anytype, doc: u32, candidate: anytype) !void {
 /// One traversal core; state owners specialize score accounting and seen-set
 /// storage without duplicating candidate movement or retention semantics.
 inline fn runGraph(state: anytype) !void {
+    var neighbor_scratch: [Reader.neighbor_scratch_bytes]u8 = undefined;
     const filtered_navigation = state.filtered_navigation;
     var entry_doc = state.field.entry;
     var entry_level = state.field.top_level;
@@ -1795,10 +1988,10 @@ inline fn runGraph(state: anytype) !void {
         var found = false;
         for (0..state.field.count) |ordinal| {
             try state.check();
-            const doc = formats.getU32(state.graph.image, state.field.entry_start + ordinal * 4);
+            const doc = try state.graph.entryDoc(state.field, ordinal);
             if (!state.eligible.contains(doc)) continue;
             entry_doc = doc;
-            entry_level = state.graph.level(state.field, doc).?;
+            entry_level = (try state.graph.tryLevel(state.field, doc)) orelse return error.CorruptFile;
             found = true;
             break;
         }
@@ -1809,7 +2002,7 @@ inline fn runGraph(state: anytype) !void {
     while (layer_id > 0) : (layer_id -= 1) {
         while (true) {
             const previous = entry.doc;
-            var neighbors = state.graph.neighbors(state.field, previous, layer_id);
+            var neighbors = try state.graph.neighborsScratch(state.field, previous, layer_id, &neighbor_scratch);
             {
                 var local_work: ?execution_mod.LocalWork = if (comptime @TypeOf(state.*).local_work_safe) execution_mod.borrowLocalWork(execution_mod.borrowCurrent()) else null;
                 if (local_work) |*work| state.local_work = work;
@@ -1857,7 +2050,12 @@ inline fn runGraph(state: anytype) !void {
         // Fail into the caller's existing exact-fallback handling instead of
         // spending the doomed budget.
         if (@as(usize, state.budgetRemaining()) < target_ef -| state.retained.items.items.len) return error.VisitLimit;
-        var neighbors = if (state.use_payload_overlay) state.graph.payloadNeighbors(state.field, current.doc, state.payload_field.?) else if (filtered_navigation) state.graph.filteredNeighbors(state.field, current.doc, 0) else state.graph.neighbors(state.field, current.doc, 0);
+        var neighbors = if (state.use_payload_overlay)
+            try state.graph.payloadNeighborsScratch(state.field, current.doc, state.payload_field.?, &neighbor_scratch)
+        else if (filtered_navigation)
+            try state.graph.filteredNeighborsScratch(state.field, current.doc, 0, &neighbor_scratch)
+        else
+            try state.graph.neighborsScratch(state.field, current.doc, 0, &neighbor_scratch);
         if (comptime StateT.local_work_safe) try state.frontier.items.ensureUnusedCapacity(state.allocator, (neighbors.bytes.len + neighbors.extra.len) / 4);
         if (filtered_navigation) {
             var buffer: [128]u32 = undefined;

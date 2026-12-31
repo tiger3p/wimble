@@ -42,6 +42,7 @@ pub const ValueKind = enum(u8) {
     json = 8,
     dense_f32 = 9,
     sparse_f32 = 10,
+    multi_dense_f32 = 11,
 };
 
 pub const WimbleHit = extern struct {
@@ -368,6 +369,16 @@ fn convertFieldInput(schema: *const wimble.Schema, inp: WimbleFieldInput) !wimbl
             break :blk .{ .vector = .{ .sparse = .{
                 .indices = ip[0..inp.vec_len],
                 .values = vp[0..inp.vec_len],
+            } } };
+        },
+        .multi_dense_f32 => blk: {
+            if (inp.vec_len == 0 or inp.u64_val == 0 or inp.u64_val > std.math.maxInt(u32)) return error.InvalidVector;
+            const rows: u32 = @intCast(inp.u64_val);
+            if (inp.vec_len % rows != 0) return error.InvalidVector;
+            const p = inp.f32_ptr orelse return error.InvalidVector;
+            break :blk .{ .vector = .{ .multi_dense = .{
+                .values = p[0..inp.vec_len],
+                .rows = rows,
             } } };
         },
     };
@@ -1049,6 +1060,46 @@ export fn wimble_sparse_search(
     return @intFromEnum(Status.ok);
 }
 
+export fn wimble_multi_vector_search(
+    reader_ptr: ?*const WimbleReader,
+    ws_ptr: ?*WimbleWorkspace,
+    field_id: u16,
+    vec_ptr: ?[*]const f32,
+    rows: usize,
+    dim: usize,
+    filter_ptr: ?[*]const u8,
+    filter_len: usize,
+    top_k: u32,
+    mode: u8,
+    out_hits: ?*?[*]const WimbleHit,
+    out_count: ?*usize,
+) callconv(.c) i32 {
+    clearLastError();
+    const h = asConstReader(reader_ptr) orelse return @intFromEnum(Status.invalid_arg);
+    const ws = asWorkspace(ws_ptr) orelse return @intFromEnum(Status.invalid_arg);
+    const oh = out_hits orelse return @intFromEnum(Status.invalid_arg);
+    const oc = out_count orelse return @intFromEnum(Status.invalid_arg);
+    oh.* = null;
+    oc.* = 0;
+
+    if (field_id >= h.reader.schema.fields.items.len) return @intFromEnum(Status.unknown_field);
+    if (h.reader.schema.fields.items[field_id].type != .vector) return @intFromEnum(Status.field_type_mismatch);
+    if (rows == 0 or rows > std.math.maxInt(u32) or dim == 0) return @intFromEnum(Status.invalid_arg);
+    const total = std.math.mul(usize, rows, dim) catch return @intFromEnum(Status.invalid_arg);
+    const vec = (vec_ptr orelse return @intFromEnum(Status.invalid_arg))[0..total];
+    const f_raw = cBufSlice(filter_ptr, filter_len) orelse return @intFromEnum(Status.invalid_arg);
+    const vec_mode = parseVecMode(mode) catch |err| return mapError(err);
+
+    const arena = ws.resetScratch();
+    const filt = parseOptionalFilter(arena, &h.reader.schema, f_raw) catch |err| return mapError(err);
+    const res = h.reader.vectorSearch(arena, field_id, .{ .multi_dense = .{ .values = vec, .rows = @intCast(rows) } }, top_k, filt, .{ .mode = vec_mode }) catch |err| return mapError(err);
+    copyHitsToWorkspace(ws, res.hits) catch |err| return mapError(err);
+
+    oh.* = if (ws.hits.items.len > 0) ws.hits.items.ptr else null;
+    oc.* = ws.hits.items.len;
+    return @intFromEnum(Status.ok);
+}
+
 export fn wimble_hybrid_f32(
     reader_ptr: ?*const WimbleReader,
     ws_ptr: ?*WimbleWorkspace,
@@ -1087,6 +1138,109 @@ export fn wimble_hybrid_f32(
     const lex_q = parseQueryAndFilter(arena, &h.reader.schema, q_raw, "") catch |err| return mapError(err);
     const filt = parseOptionalFilter(arena, &h.reader.schema, f_raw) catch |err| return mapError(err);
     const hits = h.reader.hybrid(arena, lex_q, field_id, vec, top_k, filt, .{
+        .rrf_k = rrf_k,
+        .lexical_weight = lexical_weight,
+        .vector_weight = vector_weight,
+        .vector_search = .{ .mode = vec_mode },
+    }) catch |err| return mapError(err);
+    copyHitsToWorkspace(ws, hits) catch |err| return mapError(err);
+
+    oh.* = if (ws.hits.items.len > 0) ws.hits.items.ptr else null;
+    oc.* = ws.hits.items.len;
+    return @intFromEnum(Status.ok);
+}
+
+export fn wimble_hybrid_sparse_f32(
+    reader_ptr: ?*const WimbleReader,
+    ws_ptr: ?*WimbleWorkspace,
+    query_ptr: ?[*]const u8,
+    query_len: usize,
+    field_id: u16,
+    indices_ptr: ?[*]const u32,
+    values_ptr: ?[*]const f32,
+    len: usize,
+    filter_ptr: ?[*]const u8,
+    filter_len: usize,
+    top_k: u32,
+    rrf_k: f32,
+    lexical_weight: f32,
+    vector_weight: f32,
+    mode: u8,
+    out_hits: ?*?[*]const WimbleHit,
+    out_count: ?*usize,
+) callconv(.c) i32 {
+    clearLastError();
+    const h = asConstReader(reader_ptr) orelse return @intFromEnum(Status.invalid_arg);
+    const ws = asWorkspace(ws_ptr) orelse return @intFromEnum(Status.invalid_arg);
+    const oh = out_hits orelse return @intFromEnum(Status.invalid_arg);
+    const oc = out_count orelse return @intFromEnum(Status.invalid_arg);
+    oh.* = null;
+    oc.* = 0;
+
+    if (field_id >= h.reader.schema.fields.items.len) return @intFromEnum(Status.unknown_field);
+    if (h.reader.schema.fields.items[field_id].type != .vector) return @intFromEnum(Status.field_type_mismatch);
+    const indices: []const u32 = if (len == 0) &.{} else (indices_ptr orelse return @intFromEnum(Status.invalid_arg))[0..len];
+    const values: []const f32 = if (len == 0) &.{} else (values_ptr orelse return @intFromEnum(Status.invalid_arg))[0..len];
+    const q_raw = cBufSlice(query_ptr, query_len) orelse return @intFromEnum(Status.invalid_arg);
+    const f_raw = cBufSlice(filter_ptr, filter_len) orelse return @intFromEnum(Status.invalid_arg);
+    const vec_mode = parseVecMode(mode) catch |err| return mapError(err);
+
+    const arena = ws.resetScratch();
+    const lex_q = parseQueryAndFilter(arena, &h.reader.schema, q_raw, "") catch |err| return mapError(err);
+    const filt = parseOptionalFilter(arena, &h.reader.schema, f_raw) catch |err| return mapError(err);
+    const hits = h.reader.hybridInput(arena, lex_q, field_id, .{ .sparse = .{ .indices = indices, .values = values } }, top_k, filt, .{
+        .rrf_k = rrf_k,
+        .lexical_weight = lexical_weight,
+        .vector_weight = vector_weight,
+        .vector_search = .{ .mode = vec_mode },
+    }) catch |err| return mapError(err);
+    copyHitsToWorkspace(ws, hits) catch |err| return mapError(err);
+
+    oh.* = if (ws.hits.items.len > 0) ws.hits.items.ptr else null;
+    oc.* = ws.hits.items.len;
+    return @intFromEnum(Status.ok);
+}
+
+export fn wimble_hybrid_multi_f32(
+    reader_ptr: ?*const WimbleReader,
+    ws_ptr: ?*WimbleWorkspace,
+    query_ptr: ?[*]const u8,
+    query_len: usize,
+    field_id: u16,
+    vec_ptr: ?[*]const f32,
+    rows: usize,
+    dim: usize,
+    filter_ptr: ?[*]const u8,
+    filter_len: usize,
+    top_k: u32,
+    rrf_k: f32,
+    lexical_weight: f32,
+    vector_weight: f32,
+    mode: u8,
+    out_hits: ?*?[*]const WimbleHit,
+    out_count: ?*usize,
+) callconv(.c) i32 {
+    clearLastError();
+    const h = asConstReader(reader_ptr) orelse return @intFromEnum(Status.invalid_arg);
+    const ws = asWorkspace(ws_ptr) orelse return @intFromEnum(Status.invalid_arg);
+    const oh = out_hits orelse return @intFromEnum(Status.invalid_arg);
+    const oc = out_count orelse return @intFromEnum(Status.invalid_arg);
+    oh.* = null;
+    oc.* = 0;
+
+    if (field_id >= h.reader.schema.fields.items.len) return @intFromEnum(Status.unknown_field);
+    if (h.reader.schema.fields.items[field_id].type != .vector) return @intFromEnum(Status.field_type_mismatch);
+    if (rows == 0 or rows > std.math.maxInt(u32) or dim == 0) return @intFromEnum(Status.invalid_arg);
+    const total = std.math.mul(usize, rows, dim) catch return @intFromEnum(Status.invalid_arg);
+    const vec = (vec_ptr orelse return @intFromEnum(Status.invalid_arg))[0..total];
+    const q_raw = cBufSlice(query_ptr, query_len) orelse return @intFromEnum(Status.invalid_arg);
+    const f_raw = cBufSlice(filter_ptr, filter_len) orelse return @intFromEnum(Status.invalid_arg);
+    const vec_mode = parseVecMode(mode) catch |err| return mapError(err);
+
+    const arena = ws.resetScratch();
+    const lex_q = parseQueryAndFilter(arena, &h.reader.schema, q_raw, "") catch |err| return mapError(err);
+    const filt = parseOptionalFilter(arena, &h.reader.schema, f_raw) catch |err| return mapError(err);
+    const hits = h.reader.hybridInput(arena, lex_q, field_id, .{ .multi_dense = .{ .values = vec, .rows = @intCast(rows) } }, top_k, filt, .{
         .rrf_k = rrf_k,
         .lexical_weight = lexical_weight,
         .vector_weight = vector_weight,
@@ -1173,7 +1327,12 @@ export fn wimble_doc_stored(
                     out_sf.f32_ptr = if (sp.values.len > 0) sp.values.ptr else null;
                     out_sf.vec_len = sp.indices.len;
                 },
-                .multi_dense => continue,
+                .multi_dense => |md| {
+                    out_sf.kind = @intFromEnum(ValueKind.multi_dense_f32);
+                    out_sf.f32_ptr = if (md.values.len > 0) md.values.ptr else null;
+                    out_sf.vec_len = md.values.len;
+                    out_sf.u64_val = md.rows;
+                },
             },
             else => continue,
         }
@@ -1335,7 +1494,8 @@ test "zero-copy binary C ABI lifecycle: writer, batch, lock-free reader, workspa
         \\  {"name":"id","type":"string","indexed":true,"stored":true,"fast":true},
         \\  {"name":"title","type":"text","stored":true},
         \\  {"name":"price","type":"u64","fast":true,"filter_index":true,"stored":true},
-        \\  {"name":"embedding","type":"vector","dimensions":3,"metric":"cosine","algorithm":"hnsw"}
+        \\  {"name":"embedding","type":"vector","dimensions":3,"metric":"cosine","algorithm":"hnsw"},
+        \\  {"name":"colbert","type":"vector","vector_kind":"multi_dense","dimensions":3,"metric":"cosine","algorithm":"muvera","on_disk":true,"muvera":{"num_repetitions":4,"simhash_projections":2,"projection_dimensions":3}}
         \\]}
     ;
 
@@ -1351,20 +1511,25 @@ test "zero-copy binary C ABI lifecycle: writer, batch, lock-free reader, workspa
     const title_fid: u16 = @intCast(wimble_writer_field_id(writer, "title", 5));
     const price_fid: u16 = @intCast(wimble_writer_field_id(writer, "price", 5));
     const emb_fid: u16 = @intCast(wimble_writer_field_id(writer, "embedding", 9));
+    const colbert_fid: u16 = @intCast(wimble_writer_field_id(writer, "colbert", 7));
 
     const v1 = [_]f32{ 0.95, 0.05, 0.0 };
     const v2 = [_]f32{ 0.10, 0.95, 0.0 };
+    const mv1 = [_]f32{ 0.95, 0.05, 0.0, 0.80, 0.20, 0.10 };
+    const mv2 = [_]f32{ 0.05, 0.98, 0.0, 0.10, 0.85, 0.30 };
     const d1_fields = [_]WimbleFieldInput{
         .{ .field_id = id_fid, .kind = @intFromEnum(ValueKind.string), .bytes_ptr = "d1", .bytes_len = 2 },
         .{ .field_id = title_fid, .kind = @intFromEnum(ValueKind.string), .bytes_ptr = "zig zero copy kernel", .bytes_len = 20 },
         .{ .field_id = price_fid, .kind = @intFromEnum(ValueKind.u64), .u64_val = 120 },
         .{ .field_id = emb_fid, .kind = @intFromEnum(ValueKind.dense_f32), .f32_ptr = &v1, .vec_len = 3 },
+        .{ .field_id = colbert_fid, .kind = @intFromEnum(ValueKind.multi_dense_f32), .f32_ptr = &mv1, .vec_len = 6, .u64_val = 2 },
     };
     const d2_fields = [_]WimbleFieldInput{
         .{ .field_id = id_fid, .kind = @intFromEnum(ValueKind.string), .bytes_ptr = "d2", .bytes_len = 2 },
         .{ .field_id = title_fid, .kind = @intFromEnum(ValueKind.string), .bytes_ptr = "hnsw vector index", .bytes_len = 17 },
         .{ .field_id = price_fid, .kind = @intFromEnum(ValueKind.u64), .u64_val = 280 },
         .{ .field_id = emb_fid, .kind = @intFromEnum(ValueKind.dense_f32), .f32_ptr = &v2, .vec_len = 3 },
+        .{ .field_id = colbert_fid, .kind = @intFromEnum(ValueKind.multi_dense_f32), .f32_ptr = &mv2, .vec_len = 6, .u64_val = 2 },
     };
     const batch = [_]WimbleDocInput{
         .{ .fields = &d1_fields, .field_count = d1_fields.len },
@@ -1399,6 +1564,15 @@ test "zero-copy binary C ABI lifecycle: writer, batch, lock-free reader, workspa
     const qv = [_]f32{ 0.05, 0.99, 0.0 };
     try std.testing.expectEqual(@as(i32, 0), wimble_knn_f32(reader, ws, emb_fid, &qv, 3, "", 0, 1, 0, &hits_ptr, &hit_count));
     try std.testing.expectEqual(@as(usize, 1), hit_count);
+
+    // Direct 2D multi-vector MUVERA search + hybrid multi-vector search
+    const qmv = [_]f32{ 0.05, 0.99, 0.0, 0.12, 0.88, 0.25 };
+    try std.testing.expectEqual(@as(i32, 0), wimble_multi_vector_search(reader, ws, colbert_fid, &qmv, 2, 3, "", 0, 2, 2, &hits_ptr, &hit_count));
+    try std.testing.expectEqual(@as(usize, 2), hit_count);
+    try std.testing.expectEqual(@as(u32, 1), hits_ptr.?[0].doc_id);
+
+    try std.testing.expectEqual(@as(i32, 0), wimble_hybrid_multi_f32(reader, ws, "zig", 3, colbert_fid, &qmv, 2, 3, "", 0, 2, 60.0, 1.0, 1.0, 2, &hits_ptr, &hit_count));
+    try std.testing.expectEqual(@as(usize, 2), hit_count);
 
     // Direct binary stats agg
     var stats: WimbleNumericStats = .{};

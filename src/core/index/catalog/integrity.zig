@@ -339,15 +339,45 @@ fn checkStructure(gpa: Allocator, schema: *const schema_mod.Schema, seg: *segmen
         }
         if (def.type == .vector) {
             const dense = if (def.vector_kind == .dense) seg.vector_reader.?.field(@intCast(fid)) orelse return error.CorruptFile else null;
-            const supplementary = if (def.vector_kind == .dense and def.vector_index.quantization != .none) seg.vector_extra.?.field(@intCast(fid)) orelse return error.CorruptFile else null;
+            const ext_field = if (def.vector_kind != .dense or def.vector_index.quantization != .none) seg.vector_extra.?.field(@intCast(fid)) orelse return error.CorruptFile else null;
+            const muvera_fde_vr = if (def.vector_kind == .multi_dense and def.vector_index.quantization == .binary and ext_field.?.fde_index) try ext_field.?.fdeVectors() else null;
+            const muvera_fde_qr = if (def.vector_kind == .multi_dense and def.vector_index.quantization == .binary and ext_field.?.fde_index) (try ext_field.?.fdeQuantizedReader()) orelse return error.CorruptFile else null;
             for (0..seg.meta.num_docs) |doc| {
-                const present = if (dense) |field| seg.vector_reader.?.present(field, @intCast(doc)) else (seg.vector_extra.?.field(@intCast(fid)) orelse return error.CorruptFile).present(@intCast(doc));
-                if (present != presence.contains(bits, @intCast(doc))) return error.CorruptFile;
+                const doc_u32: u32 = @intCast(doc);
+                const present = if (dense) |field| seg.vector_reader.?.present(field, doc_u32) else ext_field.?.present(doc_u32);
+                if (present != presence.contains(bits, doc_u32)) return error.CorruptFile;
                 if (present and def.vector_index.quantization == .binary) {
-                    const row = supplementary.?.row(@intCast(doc));
-                    for (0..def.dimensions) |dimension| {
-                        const encoded = row[dimension / 8] & (@as(u8, 1) << @as(u3, @intCast(dimension % 8))) != 0;
-                        if (encoded != (seg.vector_reader.?.value(dense.?, @intCast(doc), dimension) > 0)) return error.CorruptFile;
+                    var qrow_buf: [512]u8 = undefined;
+                    if (def.vector_kind == .dense) {
+                        const row = try ext_field.?.readFixedRow(doc_u32, &qrow_buf);
+                        for (0..def.dimensions) |dimension| {
+                            const encoded = row[dimension / 8] & (@as(u8, 1) << @as(u3, @intCast(dimension % 8))) != 0;
+                            if (encoded != (seg.vector_reader.?.value(dense.?, doc_u32, dimension) > 0)) return error.CorruptFile;
+                        }
+                    } else if (def.vector_kind == .multi_dense) {
+                        if (ext_field.?.fde_index) {
+                            const fde_vf = muvera_fde_vr.?.field(@intCast(fid)) orelse return error.CorruptFile;
+                            const fde_qf = muvera_fde_qr.?.field(@intCast(fid)) orelse return error.CorruptFile;
+                            const row = try fde_qf.readFixedRow(doc_u32, &qrow_buf);
+                            for (0..fde_vf.dimensions) |dimension| {
+                                const encoded = row[dimension / 8] & (@as(u8, 1) << @as(u3, @intCast(dimension % 8))) != 0;
+                                if (encoded != (muvera_fde_vr.?.value(fde_vf, doc_u32, dimension) > 0)) return error.CorruptFile;
+                            }
+                        } else {
+                            const range = ext_field.?.multiRowRange(doc_u32) orelse return error.CorruptFile;
+                            const rows_vr = ext_field.?.rows();
+                            const rows_vf = rows_vr.field(@intCast(fid)) orelse return error.CorruptFile;
+                            const q_src = ext_field.?.rowQuantizedSource();
+                            const stride = vector_extra_mod.navigationRowBytes(.binary, def.dimensions);
+                            for (0..range.count) |r_idx| {
+                                const tok_ord = range.first + @as(u32, @intCast(r_idx));
+                                try q_src.readExact(@as(u64, tok_ord) * stride, qrow_buf[0..stride]);
+                                for (0..def.dimensions) |dimension| {
+                                    const encoded = qrow_buf[dimension / 8] & (@as(u8, 1) << @as(u3, @intCast(dimension % 8))) != 0;
+                                    if (encoded != (rows_vr.value(rows_vf, tok_ord, dimension) > 0)) return error.CorruptFile;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1355,5 +1385,212 @@ test "ZS-493 paged_blocks serves all column formats, spatial trees, filter index
         try std.testing.expect(!seg.column_owner.?.isMapped());
         for (seg.payload.fields) |*pf| try std.testing.expect(!pf.isMapped());
         try checkStructure(a, &merged.schema, seg);
+    }
+}
+
+test "ZS-504 paged_blocks serves all vector formats, quantizations, sparse WAND, multi_dense, merge, and integrity with hard zero-mmap admission, plus plaintext on_disk mode" {
+    const core = @import("../../root.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ZeroMapGuard = struct {
+        map_attempts: std.atomic.Value(usize) = .init(0),
+        fn acquire(ctx: *anyopaque, kind: directory.Admission.Kind, bytes: u64) anyerror!void {
+            _ = bytes;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (kind == .mapping) {
+                _ = self.map_attempts.fetchAdd(1, .monotonic);
+                return error.OutOfMemory;
+            }
+        }
+        fn releaseMapping(_: *anyopaque, _: u64) void {}
+        fn admission(self: *@This()) directory.Admission {
+            return .{ .context = self, .acquire = acquire, .release_mapping = releaseMapping };
+        }
+    };
+
+    // Part 1: `Directory.paged_blocks = true` with hard 0-byte mapping admission across every vector path!
+    {
+        var fixture = try TestIndex.init();
+        defer fixture.deinit();
+        var schema = schema_mod.Schema.init(a);
+        defer schema.deinit();
+        _ = try schema.addField(.{ .name = "title", .type = .text, .indexed = true, .stored = true }); // 0
+        _ = try schema.addField(.{ .name = "tier", .type = .u64, .stored = true, .filter_index = true }); // 1 (engages binary HNSW payload_links!)
+        _ = try schema.addField(.{ .name = "v_none", .type = .vector, .dimensions = 8, .metric = .cosine, .stored = true, .vector_index = .{ .algorithm = .hnsw, .hnsw = .{ .m = 8, .ef_construction = 32 } } }); // 2
+        _ = try schema.addField(.{ .name = "v_sq8", .type = .vector, .dimensions = 8, .metric = .dot, .stored = true, .vector_index = .{ .algorithm = .hnsw, .quantization = .scalar8, .hnsw = .{ .m = 8, .ef_construction = 32 } } }); // 3
+        _ = try schema.addField(.{ .name = "v_bin", .type = .vector, .dimensions = 16, .metric = .cosine, .stored = true, .vector_index = .{ .algorithm = .hnsw, .quantization = .binary, .hnsw = .{ .m = 8, .ef_construction = 32 } } }); // 4
+        _ = try schema.addField(.{ .name = "v_pq8", .type = .vector, .dimensions = 8, .metric = .l2, .vector_datatype = .float16, .stored = true, .vector_index = .{ .algorithm = .hnsw, .quantization = .product8, .hnsw = .{ .m = 8, .ef_construction = 32 } } }); // 5
+        _ = try schema.addField(.{ .name = "v_rot4", .type = .vector, .dimensions = 8, .metric = .dot, .vector_datatype = .uint8, .stored = true, .vector_index = .{ .algorithm = .hnsw, .quantization = .rotated4, .hnsw = .{ .m = 8, .ef_construction = 32 } } }); // 6
+        _ = try schema.addField(.{ .name = "v_sparse", .type = .vector, .vector_kind = .sparse, .metric = .dot, .sparse_modifier = .idf, .stored = true }); // 7
+        _ = try schema.addField(.{ .name = "v_multi", .type = .vector, .vector_kind = .multi_dense, .dimensions = 4, .metric = .cosine, .stored = true, .vector_index = .{ .algorithm = .hnsw, .quantization = .scalar8, .hnsw = .{ .m = 8, .ef_construction = 32 } } }); // 8
+        _ = try schema.addField(.{ .name = "v_muvera", .type = .vector, .vector_kind = .multi_dense, .dimensions = 4, .metric = .cosine, .stored = true, .vector_index = .{ .algorithm = .muvera, .quantization = .scalar8, .hnsw = .{ .m = 8, .ef_construction = 32 }, .muvera = .{ .num_repetitions = 6, .simhash_projections = 3, .projection_dimensions = 4 } } }); // 9
+
+        var zero_guard = ZeroMapGuard{};
+        var writer = try writer_mod.IndexWriter.create(a, io, fixture.path(), &schema);
+        defer writer.deinit();
+        writer.dir.paged_blocks = true;
+        writer.dir.resources = zero_guard.admission();
+
+        // 300 docs across 2 segments (> 256 docs in segment 1 so sparse WAND blocks & upper HNSW layers exist).
+        for (0..300) |i| {
+            const fi: f32 = @floatFromInt(i + 1);
+            const title = try std.fmt.allocPrint(a, "doc{d} vector engine", .{i});
+            defer a.free(title);
+            const tier = try std.fmt.allocPrint(a, "{d}", .{i % 6});
+            defer a.free(tier);
+            var v8: [8]f32 = undefined;
+            for (0..8) |d| v8[d] = @sin(fi * 0.13 + @as(f32, @floatFromInt(d)) * 0.7) + 1.5;
+            var v16: [16]f32 = undefined;
+            for (0..16) |d| v16[d] = if (((i + d) % 3) == 0) 1.25 + @as(f32, @floatFromInt(d)) * 0.1 else -0.75 - @as(f32, @floatFromInt(d)) * 0.05;
+            var vu8: [8]f32 = undefined;
+            for (0..8) |d| vu8[d] = @floatFromInt(((i * 7 + d * 13) % 200) + 1);
+            const mvals = [_]f32{
+                @cos(fi * 0.1) + 2.0, @sin(fi * 0.1) + 2.0, 0.5, 1.0,
+                0.25, @cos(fi * 0.2) + 1.5, @sin(fi * 0.2) + 1.5, 0.75,
+            };
+            const sp_idx = [_]u32{ 1, @intCast(2 + (i % 11)), 100 };
+            const sp_val = [_]f32{ 0.5 + @as(f32, @floatFromInt(i % 9)), 2.25, if (i == 277) 50.0 else 0.1 };
+
+            try writer.addEncodedDocument(.{
+                .fields = &.{
+                    .{ .field_id = 0, .value = title },
+                    .{ .field_id = 1, .value = tier },
+                },
+                .vectors = &.{
+                    .{ .field_id = 2, .values = &v8 },
+                    .{ .field_id = 3, .values = &v8 },
+                    .{ .field_id = 4, .values = &v16 },
+                    .{ .field_id = 5, .values = &v8 },
+                    .{ .field_id = 6, .values = &vu8 },
+                },
+                .sparse_vectors = &.{.{ .field_id = 7, .indices = &sp_idx, .values = &sp_val }},
+                .multi_vectors = &.{
+                    .{ .field_id = 8, .values = &mvals, .rows = 2 },
+                    .{ .field_id = 9, .values = &mvals, .rows = 2 },
+                },
+            });
+            if (i == 265) try writer.commit();
+        }
+        _ = try writer.deleteTerm("title", "doc5");
+        _ = try writer.deleteTerm("title", "doc270");
+        try writer.commit();
+        try std.testing.expectEqual(@as(usize, 0), zero_guard.map_attempts.load(.monotonic));
+
+        const verifyPagedReader = struct {
+            fn run(alloc: Allocator, rdr: *reader_mod.IndexReader) !void {
+                for (rdr.segments) |*seg| {
+                    try std.testing.expect(!seg.vector_file.?.isMapped());
+                    try std.testing.expect(!seg.vector_extra_file.?.isMapped());
+                    try std.testing.expect(!seg.vector_backend.isMapped());
+                    try checkStructure(alloc, &rdr.schema, seg);
+                }
+                var arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer arena_state.deinit();
+                const qa = arena_state.allocator();
+
+                const q8 = [_]f32{ 1.8, 2.1, 1.2, 0.9, 2.3, 1.7, 1.1, 2.0 };
+                const q16 = [_]f32{ 1.3, -0.8, -0.9, 1.5, -0.9, -1.0, 1.9, -1.1, -1.2, 2.2, -1.2, -1.3, 2.5, -1.4, -1.5, 2.8 };
+                const qu8 = [_]f32{ 10, 40, 80, 120, 160, 30, 70, 110 };
+
+                for ([_]u16{ 2, 3, 5 }) |fid| {
+                    const res = try rdr.vectorSearch(qa, fid, .{ .dense = &q8 }, 5, null, .{ .mode = .ann, .ef_search = 48 });
+                    try std.testing.expectEqual(@as(usize, 5), res.hits.len);
+                    try std.testing.expect(res.stats.ann_segments > 0);
+                }
+                // Binary HNSW with payload filter overlay (`tier` range [2..2])!
+                const tier_filter: core.search.Query = .{ .root = .{ .range = .{ .field = 1, .min = 2, .max = 2 } } };
+                const bin_res = try rdr.vectorSearch(qa, 4, .{ .dense = &q16 }, 5, tier_filter, .{ .mode = .ann, .ef_search = 48 });
+                try std.testing.expectEqual(@as(usize, 5), bin_res.hits.len);
+                try std.testing.expect(bin_res.stats.ann_segments > 0);
+
+                const rot_res = try rdr.vectorSearch(qa, 6, .{ .dense = &qu8 }, 5, null, .{ .mode = .ann, .ef_search = 48 });
+                try std.testing.expectEqual(@as(usize, 5), rot_res.hits.len);
+
+                // Sparse WAND + IDF over paged `.vextra` (`doc277` has weight 50.0 on dim 100)!
+                const sp_exact = try rdr.vectorSearch(qa, 7, .{ .sparse = .{ .indices = &.{ 1, 100 }, .values = &.{ 1.0, 2.0 } } }, 5, null, .{ .mode = .exact });
+                try std.testing.expectEqual(@as(usize, 5), sp_exact.hits.len);
+
+                // Multi-dense ANN + exact parity over paged `.vextra`!
+                const qm = [_]f32{ 2.5, 2.2, 0.5, 1.0, 0.25, 1.8, 2.1, 0.75 };
+                const mv_ann = try rdr.vectorSearch(qa, 8, .{ .multi_dense = .{ .values = &qm, .rows = 2 } }, 5, null, .{ .mode = .ann, .ef_search = 64 });
+                const mv_exact = try rdr.vectorSearch(qa, 8, .{ .multi_dense = .{ .values = &qm, .rows = 2 } }, 5, null, .{ .mode = .exact });
+                try std.testing.expectEqual(@as(usize, 5), mv_ann.hits.len);
+                try std.testing.expectEqual(mv_exact.hits[0].doc_id, mv_ann.hits[0].doc_id);
+                try std.testing.expectApproxEqAbs(mv_exact.hits[0].score, mv_ann.hits[0].score, 1e-5);
+
+                const muvera_ann = try rdr.vectorSearch(qa, 9, .{ .multi_dense = .{ .values = &qm, .rows = 2 } }, 5, null, .{ .mode = .ann, .ef_search = 64 });
+                const muvera_exact = try rdr.vectorSearch(qa, 9, .{ .multi_dense = .{ .values = &qm, .rows = 2 } }, 5, null, .{ .mode = .exact });
+                try std.testing.expectEqual(@as(usize, 5), muvera_ann.hits.len);
+                try std.testing.expect(muvera_ann.stats.ann_segments > 0);
+                try std.testing.expectEqual(muvera_exact.hits[0].doc_id, muvera_ann.hits[0].doc_id);
+                try std.testing.expectApproxEqAbs(muvera_exact.hits[0].score, muvera_ann.hits[0].score, 1e-5);
+
+                // Stored/original value retrieval over paged `.vector` & `.vextra`
+                var v_owned = try rdr.vectorValuesOwned(alloc, .{ .segment_ord = 0, .doc_id = 0 }, 2);
+                defer v_owned.deinit();
+                try std.testing.expectEqual(@as(usize, 8), v_owned.value.?.dense.len);
+                var m_owned = try rdr.vectorValuesOwned(alloc, .{ .segment_ord = 0, .doc_id = 0 }, 8);
+                defer m_owned.deinit();
+                try std.testing.expectEqual(@as(u32, 2), m_owned.value.?.multi_dense.rows);
+            }
+        }.run;
+
+        {
+            var reader = try writer.reader();
+            defer reader.deinit();
+            try std.testing.expectEqual(@as(usize, 2), reader.segments.len);
+            try verifyPagedReader(a, &reader);
+        }
+
+        // Full segment merge (`optimize()`) under `paged_blocks = true` AND 0-byte mapping admission!
+        try writer.optimize();
+        try std.testing.expectEqual(@as(usize, 0), zero_guard.map_attempts.load(.monotonic));
+        {
+            var merged = try writer.reader();
+            defer merged.deinit();
+            try std.testing.expectEqual(@as(usize, 1), merged.segments.len);
+            try verifyPagedReader(a, &merged);
+            try check(a, &writer.dir, &writer.mn.segments.items[0], &schema);
+        }
+    }
+
+    // Part 2: Plaintext `vector_index.on_disk = true` (`paged_blocks == false`):
+    // `.vector` originals use 0 `mmap` bytes (`!vector_file.isMapped()`), while `.hnsw` and `.vextra` quantized codes stay mapped!
+    {
+        var fixture = try TestIndex.init();
+        defer fixture.deinit();
+        var schema = schema_mod.Schema.init(a);
+        defer schema.deinit();
+        _ = try schema.addField(.{
+            .name = "emb",
+            .type = .vector,
+            .dimensions = 8,
+            .metric = .cosine,
+            .vector_index = .{ .algorithm = .hnsw, .quantization = .scalar8, .on_disk = true, .hnsw = .{ .m = 8, .ef_construction = 32 } },
+        });
+        var writer = try writer_mod.IndexWriter.create(a, io, fixture.path(), &schema);
+        defer writer.deinit();
+        for (0..40) |i| {
+            const fi: f32 = @floatFromInt(i + 1);
+            const v = [_]f32{ fi, 1.0, 0.5, 0.25, 2.0, fi * 0.5, 0.75, 1.25 };
+            try writer.addEncodedDocument(.{ .vectors = &.{.{ .field_id = 0, .values = &v }} });
+        }
+        try writer.commit();
+
+        var reader = try reader_mod.IndexReader.open(a, io, fixture.path());
+        defer reader.deinit();
+        const seg = &reader.segments[0];
+        try std.testing.expect(!seg.vector_file.?.isMapped());
+        try std.testing.expect(seg.vector_extra_file.?.isMapped());
+        try std.testing.expect(seg.vector_backend.isMapped());
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const q = [_]f32{ 40.0, 1.0, 0.5, 0.25, 2.0, 20.0, 0.75, 1.25 };
+        const ann = try reader.vectorSearch(arena.allocator(), 0, .{ .dense = &q }, 5, null, .{ .mode = .ann, .ef_search = 32 });
+        const exact = try reader.vectorSearch(arena.allocator(), 0, .{ .dense = &q }, 5, null, .{ .mode = .exact });
+        try std.testing.expectEqualSlices(core.search.Hit, exact.hits, ann.hits);
+        try checkIndex(a, io, fixture.path());
     }
 }

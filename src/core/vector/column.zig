@@ -1,5 +1,7 @@
 //! Persistent float32 vectors. Exact k-NN is the correctness oracle for future ANN.
 const formats = @import("../storage/formats.zig");
+const io_codec = @import("../storage/io.zig");
+const checksum_mod = @import("../storage/checksum.zig");
 const execution_mod = @import("../runtime/execution.zig");
 const kernel = @import("kernel.zig");
 const config_mod = @import("config.zig");
@@ -193,8 +195,19 @@ pub const StreamWriter = struct {
     /// Input must be a row from Reader.init's validated immutable image.
     pub fn copyRow(self: *StreamWriter, reader: Reader, field: Reader.Field, doc: u32) !void {
         if (self.failed or self.remaining_rows == 0 or doc >= reader.num_docs or field.stride != self.stride or field.metric != self.metric or field.datatype != self.datatype) return error.InvalidVector;
-        const start = field.start + @as(usize, doc) * field.stride;
-        try self.bytes(reader.image[start .. start + field.stride]);
+        const start = field.start + @as(u64, doc) * field.stride;
+        switch (reader.source) {
+            .slice => |image| {
+                const s: usize = @intCast(start);
+                try self.bytes(image[s .. s + field.stride]);
+            },
+            .file => |pf| {
+                var row_buf: [16393]u8 = undefined;
+                if (field.stride > row_buf.len) return error.CorruptFile;
+                try pf.readExact(start, row_buf[0..field.stride]);
+                try self.bytes(row_buf[0..field.stride]);
+            },
+        }
         self.remaining_rows -= 1;
     }
     pub fn finish(self: *StreamWriter) !void {
@@ -205,122 +218,204 @@ pub const StreamWriter = struct {
     }
 };
 
+pub const max_row_bytes: usize = 1 + 4096 * 4 + 8;
+
 pub const Reader = struct {
-    image: []const u8,
+    source: io_codec.ByteSource,
     num_docs: u32,
     num_fields: u16,
+    has_receipt: bool = false,
+    crc32: u32 = 0,
     pub const Navigation = union(enum) {
-        scalar8: struct { offsets: ?[]const u8, data: []const u8, stride: usize = 0 },
-        binary: struct { offsets: ?[]const u8, data: []const u8, stride: usize = 0 },
-        product8: struct { offsets: ?[]const u8, data: []const u8, book: []const u8, stride: usize = 0 },
-        rotated4: struct { offsets: ?[]const u8, data: []const u8, stride: usize = 0 },
+        scalar8: struct { offsets: ?io_codec.ByteSource, data: io_codec.ByteSource, stride: usize = 0 },
+        binary: struct { offsets: ?io_codec.ByteSource, data: io_codec.ByteSource, stride: usize = 0 },
+        product8: struct { offsets: ?io_codec.ByteSource, data: io_codec.ByteSource, book: io_codec.ByteSource, stride: usize = 0 },
+        rotated4: struct { offsets: ?io_codec.ByteSource, data: io_codec.ByteSource, stride: usize = 0 },
 
-        pub fn row(self: Navigation, doc: u32, dimensions: u16) []const u8 {
+        fn rowLength(self: Navigation, dimensions: u16) usize {
+            return switch (self) {
+                .scalar8 => scalar8.rowBytes(dimensions),
+                .product8 => product.rowBytes(dimensions),
+                .rotated4 => rotated.rowBytes(dimensions),
+                .binary => binary.rowBytes(dimensions),
+            };
+        }
+
+        pub inline fn rowSlice(self: Navigation, doc: u32, dimensions: u16) ?[]const u8 {
             return switch (self) {
                 inline else => |storage| blk: {
-                    const start: usize = if (storage.offsets) |offsets| @intCast(formats.getU64(offsets, @as(usize, doc) * 8)) else @as(usize, doc) * storage.stride;
-                    const len: usize = switch (self) {
-                        .scalar8 => scalar8.rowBytes(dimensions),
-                        .product8 => product.rowBytes(dimensions),
-                        .rotated4 => rotated.rowBytes(dimensions),
-                        .binary => binary.rowBytes(dimensions),
-                    };
-                    break :blk storage.data[start..][0..len];
+                    const data_slice = storage.data.sliceOrNull() orelse break :blk null;
+                    const start: usize = if (storage.offsets) |offsets| off_blk: {
+                        const off_slice = offsets.sliceOrNull() orelse break :blk null;
+                        break :off_blk @intCast(formats.getU64(off_slice, @as(usize, doc) * 8));
+                    } else @as(usize, doc) * storage.stride;
+                    const len = self.rowLength(dimensions);
+                    break :blk data_slice[start..][0..len];
                 },
             };
         }
+
+        pub inline fn readRow(self: Navigation, doc: u32, dimensions: u16, buf: []u8) Error![]const u8 {
+            if (self.rowSlice(doc, dimensions)) |s| return s;
+            return switch (self) {
+                inline else => |storage| blk: {
+                    const start: u64 = if (storage.offsets) |offsets|
+                        offsets.readU64(@as(u64, doc) * 8) catch return error.CorruptFile
+                    else
+                        @as(u64, doc) * storage.stride;
+                    const len = self.rowLength(dimensions);
+                    if (len > buf.len) return error.CorruptFile;
+                    storage.data.readExact(start, buf[0..len]) catch return error.CorruptFile;
+                    break :blk buf[0..len];
+                },
+            };
+        }
+
+        pub fn row(self: Navigation, doc: u32, dimensions: u16) []const u8 {
+            return self.rowSlice(doc, dimensions).?;
+        }
     };
-    pub const Field = struct { dimensions: u16, metric: Metric, datatype: Datatype, start: usize, stride: usize, quantized: ?Navigation = null };
+    pub const Field = struct { dimensions: u16, metric: Metric, datatype: Datatype, start: u64, stride: usize, quantized: ?Navigation = null };
 
     /// Fast structural reader for freshly-written in-memory images produced by
     /// `write()` in the same flush, where every float, canonical norm, and CRC
     /// has already been validated during serialization. Disk/untrusted bytes
-    /// MUST always use `init()`.
+    /// MUST always use `init()` / `initSource()`.
     pub fn initTrusted(image: []const u8) !Reader {
-        return initImpl(false, image);
+        return initTrustedSource(.fromSlice(image));
+    }
+
+    pub fn initTrustedSource(source: io_codec.ByteSource) !Reader {
+        return initImpl(false, source);
     }
 
     pub fn init(image: []const u8) !Reader {
-        return initImpl(true, image);
+        return initSource(.fromSlice(image));
     }
 
-    fn initImpl(comptime verify: bool, image: []const u8) !Reader {
-        _ = try formats.verifyHeader(image, magic);
-        if (image.len < 16) return error.CorruptFile;
-        const end = image.len - 4;
-        if (verify and std.hash.crc.@"CRC-32/ISO-HDLC".hash(image[0..end]) != formats.getU32(image, end)) return error.CorruptFile;
-        const r = Reader{ .image = image, .num_docs = formats.getU32(image, 6), .num_fields = formats.getU16(image, 10) };
-        var off: usize = 12;
+    pub fn initSource(source: io_codec.ByteSource) !Reader {
+        return initImpl(true, source);
+    }
+
+    pub fn integrityReceipt(self: Reader) ?checksum_mod.Receipt {
+        if (!self.has_receipt) return null;
+        return .{ .size = self.source.len(), .crc32 = self.crc32 };
+    }
+
+    fn validateRowSlice(comptime datatype: Datatype, metric: Metric, dims: u16, stride: usize, comp_bytes: usize, row: []const u8) Error!void {
+        if (row.len != stride or row[0] > 1) return error.CorruptFile;
+        const stored_norm = if (metric == .cosine) formats.getU64(row, 1 + comp_bytes) else 0;
+        if (row[0] == 0) {
+            if (stored_norm != 0) return error.CorruptFile;
+            return;
+        }
+        switch (datatype) {
+            .float32 => {
+                const U = @Vector(4, u32);
+                const exp_mask: U = @splat(0x7f800000);
+                const row_bytes = row[1..][0..comp_bytes];
+                var norm = kernel.SquaredNorm{};
+                var invalid: @Vector(4, bool) = @splat(false);
+                var dim: usize = 0;
+                const total_words: usize = dims;
+                while (total_words - dim >= 4) : (dim += 4) {
+                    const bits: U = .{
+                        formats.getU32(row_bytes, (dim + 0) * 4),
+                        formats.getU32(row_bytes, (dim + 1) * 4),
+                        formats.getU32(row_bytes, (dim + 2) * 4),
+                        formats.getU32(row_bytes, (dim + 3) * 4),
+                    };
+                    invalid |= (bits & exp_mask) == exp_mask;
+                    if (metric == .cosine) {
+                        const vals: @Vector(4, f32) = @bitCast(bits);
+                        inline for (0..4) |lane| norm.add(vals[lane]);
+                    }
+                }
+                if (@reduce(.Or, invalid)) return error.CorruptFile;
+                while (dim < total_words) : (dim += 1) {
+                    const bits = formats.getU32(row_bytes, dim * 4);
+                    if (bits & 0x7f800000 == 0x7f800000) return error.CorruptFile;
+                    if (metric == .cosine) norm.add(@as(f32, @bitCast(bits)));
+                }
+                if (metric == .cosine and (norm.value == 0 or stored_norm != @as(u64, @bitCast(norm.value)))) return error.CorruptFile;
+            },
+            .float16, .uint8 => {
+                var norm = kernel.SquaredNorm{};
+                for (0..dims) |dim| {
+                    const component = 1 + dim * componentBytes(datatype);
+                    const scalar: f32 = if (datatype == .float16)
+                        @as(f16, @bitCast(formats.getU16(row, component)))
+                    else
+                        @floatFromInt(row[component]);
+                    if (!std.math.isFinite(scalar)) return error.CorruptFile;
+                    if (metric == .cosine) norm.add(scalar);
+                }
+                if (metric == .cosine and (norm.value == 0 or stored_norm != @as(u64, @bitCast(norm.value)))) return error.CorruptFile;
+            },
+        }
+    }
+
+    fn initImpl(comptime verify: bool, source: io_codec.ByteSource) !Reader {
+        const total = source.len();
+        if (total < 16) return error.CorruptFile;
+        var hdr: [12]u8 = undefined;
+        source.readExact(0, &hdr) catch return error.CorruptFile;
+        _ = formats.verifyHeader(&hdr, magic) catch return error.CorruptFile;
+        const end = total - 4;
+        var full_crc: u32 = 0;
+        if (verify) {
+            const actual_crc = source.crc32Range(0, end) catch return error.CorruptFile;
+            var foot: [4]u8 = undefined;
+            source.readExact(end, &foot) catch return error.CorruptFile;
+            if (actual_crc != formats.getU32(&foot, 0)) return error.CorruptFile;
+            full_crc = checksum_mod.Crc32.extend(actual_crc, &foot);
+        }
+        const r = Reader{ .source = source, .num_docs = formats.getU32(&hdr, 6), .num_fields = formats.getU16(&hdr, 10), .has_receipt = verify, .crc32 = full_crc };
+        var off: u64 = 12;
         var previous: ?u16 = null;
         for (0..r.num_fields) |_| {
-            if (off + 6 > end) return error.CorruptFile;
-            const fid = formats.getU16(image, off);
-            const dims = formats.getU16(image, off + 2);
-            if (dims == 0 or dims > 4096 or image[off + 4] > @backingInt(Metric.manhattan) or image[off + 5] > @backingInt(Datatype.uint8)) return error.CorruptFile;
+            if (off > end or end - off < 6) return error.CorruptFile;
+            var fhdr: [6]u8 = undefined;
+            source.readExact(off, &fhdr) catch return error.CorruptFile;
+            const fid = formats.getU16(&fhdr, 0);
+            const dims = formats.getU16(&fhdr, 2);
+            if (dims == 0 or dims > 4096 or fhdr[4] > @backingInt(Metric.manhattan) or fhdr[5] > @backingInt(Datatype.uint8)) return error.CorruptFile;
             if (previous) |p| if (fid <= p) return error.CorruptFile;
             previous = fid;
-            const metric: Metric = @fromBackingInt(@intCast(image[off + 4]));
-            const datatype: Datatype = @fromBackingInt(@intCast(image[off + 5]));
+            const metric: Metric = @fromBackingInt(@intCast(fhdr[4]));
+            const datatype: Datatype = @fromBackingInt(@intCast(fhdr[5]));
             const stride = rowStride(dims, metric, datatype);
-            const bytes = std.math.mul(usize, r.num_docs, stride) catch return error.CorruptFile;
+            const bytes = std.math.mul(u64, r.num_docs, stride) catch return error.CorruptFile;
             if (bytes > end - off - 6) return error.CorruptFile;
             if (verify) {
                 const comp_bytes = @as(usize, dims) * componentBytes(datatype);
-                switch (datatype) {
-                    .float32 => {
-                        const U = @Vector(4, u32);
-                        const exp_mask: U = @splat(0x7f800000);
-                        for (0..r.num_docs) |doc| {
-                            const start = off + 6 + doc * stride;
-                            if (image[start] > 1) return error.CorruptFile;
-                            const stored_norm = if (metric == .cosine) formats.getU64(image, start + 1 + comp_bytes) else 0;
-                            if (image[start] == 0) {
-                                if (stored_norm != 0) return error.CorruptFile;
-                                continue;
-                            }
-                            const row_bytes = image[start + 1 ..][0..comp_bytes];
-                            const words = std.mem.bytesAsSlice(u32, row_bytes);
-                            var norm = kernel.SquaredNorm{};
-                            var invalid: @Vector(4, bool) = @splat(false);
-                            var dim: usize = 0;
-                            while (words.len - dim >= 4) : (dim += 4) {
-                                var bits: U = words[dim..][0..4].*;
-                                if (@import("builtin").cpu.arch.endian() == .big) bits = @byteSwap(bits);
-                                invalid |= (bits & exp_mask) == exp_mask;
-                                if (metric == .cosine) {
-                                    const vals: @Vector(4, f32) = @bitCast(bits);
-                                    inline for (0..4) |lane| norm.add(vals[lane]);
+                switch (source) {
+                    .slice => |image| {
+                        const base: usize = @intCast(off + 6);
+                        switch (datatype) {
+                            inline else => |dt| {
+                                for (0..r.num_docs) |doc| {
+                                    const row = image[base + doc * stride ..][0..stride];
+                                    try validateRowSlice(dt, metric, dims, stride, comp_bytes, row);
                                 }
-                            }
-                            if (@reduce(.Or, invalid)) return error.CorruptFile;
-                            while (dim < words.len) : (dim += 1) {
-                                const bits = if (@import("builtin").cpu.arch.endian() == .big) @byteSwap(words[dim]) else words[dim];
-                                if (bits & 0x7f800000 == 0x7f800000) return error.CorruptFile;
-                                if (metric == .cosine) norm.add(@as(f32, @bitCast(bits)));
-                            }
-                            if (metric == .cosine and (norm.value == 0 or stored_norm != @as(u64, @bitCast(norm.value)))) return error.CorruptFile;
+                            },
                         }
                     },
-                    .float16, .uint8 => {
-                        for (0..r.num_docs) |doc| {
-                            const start = off + 6 + doc * stride;
-                            if (image[start] > 1) return error.CorruptFile;
-                            const stored_norm = if (metric == .cosine) formats.getU64(image, start + 1 + comp_bytes) else 0;
-                            if (image[start] == 0) {
-                                if (stored_norm != 0) return error.CorruptFile;
-                                continue;
-                            }
-                            var norm = kernel.SquaredNorm{};
-                            for (0..dims) |dim| {
-                                const component = start + 1 + dim * componentBytes(datatype);
-                                const scalar: f32 = if (datatype == .float16)
-                                    @as(f16, @bitCast(formats.getU16(image, component)))
-                                else
-                                    @floatFromInt(image[component]);
-                                if (!std.math.isFinite(scalar)) return error.CorruptFile;
-                                if (metric == .cosine) norm.add(scalar);
-                            }
-                            if (metric == .cosine and (norm.value == 0 or stored_norm != @as(u64, @bitCast(norm.value)))) return error.CorruptFile;
+                    .file => |pf| {
+                        var chunk_buf: [32 * 1024]u8 = undefined;
+                        const batch_cap = @max(@as(usize, 1), chunk_buf.len / stride);
+                        var doc: usize = 0;
+                        switch (datatype) {
+                            inline else => |dt| {
+                                while (doc < r.num_docs) {
+                                    const batch: usize = @min(batch_cap, @as(usize, r.num_docs) - doc);
+                                    pf.readExact(off + 6 + @as(u64, doc) * stride, chunk_buf[0 .. batch * stride]) catch return error.CorruptFile;
+                                    for (0..batch) |i| {
+                                        try validateRowSlice(dt, metric, dims, stride, comp_bytes, chunk_buf[i * stride ..][0..stride]);
+                                    }
+                                    doc += batch;
+                                }
+                            },
                         }
                     },
                 }
@@ -334,22 +429,24 @@ pub const Reader = struct {
     pub const FieldEntry = struct { id: u16, field: Field };
     pub const FieldIterator = struct {
         reader: Reader,
-        off: usize = 12,
+        off: u64 = 12,
         remaining: u16,
 
         pub fn next(self: *FieldIterator) ?FieldEntry {
             if (self.remaining == 0) return null;
             self.remaining -= 1;
-            const id = formats.getU16(self.reader.image, self.off);
-            const dims = formats.getU16(self.reader.image, self.off + 2);
-            const metric: Metric = @fromBackingInt(@intCast(self.reader.image[self.off + 4]));
-            const datatype: Datatype = @fromBackingInt(@intCast(self.reader.image[self.off + 5]));
+            var fhdr: [6]u8 = undefined;
+            self.reader.source.readExact(self.off, &fhdr) catch return null;
+            const id = formats.getU16(&fhdr, 0);
+            const dims = formats.getU16(&fhdr, 2);
+            const metric: Metric = @fromBackingInt(@intCast(fhdr[4]));
+            const datatype: Datatype = @fromBackingInt(@intCast(fhdr[5]));
             const stride = rowStride(dims, metric, datatype);
             const entry = FieldEntry{
                 .id = id,
                 .field = .{ .dimensions = dims, .metric = metric, .datatype = datatype, .start = self.off + 6, .stride = stride },
             };
-            self.off += 6 + @as(usize, self.reader.num_docs) * stride;
+            self.off += 6 + @as(u64, self.reader.num_docs) * stride;
             return entry;
         }
     };
@@ -367,30 +464,104 @@ pub const Reader = struct {
     }
 
     pub fn present(self: Reader, f: Field, doc: u32) bool {
-        return doc < self.num_docs and self.image[f.start + @as(usize, doc) * f.stride] == 1;
-    }
-    pub fn value(self: Reader, f: Field, doc: u32, dim: usize) f32 {
-        const start = f.start + @as(usize, doc) * f.stride + 1 + dim * componentBytes(f.datatype);
-        return switch (f.datatype) {
-            .float32 => @bitCast(formats.getU32(self.image, start)),
-            .float16 => @as(f16, @bitCast(formats.getU16(self.image, start))),
-            .uint8 => @floatFromInt(self.image[start]),
+        if (doc >= self.num_docs) return false;
+        const pos = f.start + @as(u64, doc) * f.stride;
+        return switch (self.source) {
+            .slice => |image| image[@intCast(pos)] == 1,
+            .file => |pf| blk: {
+                var b: [1]u8 = undefined;
+                pf.readExact(pos, &b) catch break :blk false;
+                break :blk b[0] == 1;
+            },
         };
     }
-    pub fn squaredNorm(self: Reader, f: Field, doc: u32) f64 {
-        std.debug.assert(f.metric == .cosine);
-        return @bitCast(formats.getU64(self.image, f.start + @as(usize, doc) * f.stride + 1 + @as(usize, f.dimensions) * componentBytes(f.datatype)));
+    pub fn value(self: Reader, f: Field, doc: u32, dim: usize) f32 {
+        const start = f.start + @as(u64, doc) * f.stride + 1 + @as(u64, dim) * componentBytes(f.datatype);
+        return switch (f.datatype) {
+            .float32 => @bitCast(self.source.readU32(start) catch 0),
+            .float16 => @as(f16, @bitCast(self.source.readU16(start) catch 0)),
+            .uint8 => switch (self.source) {
+                .slice => |image| @floatFromInt(image[@intCast(start)]),
+                .file => |pf| blk: {
+                    var b: [1]u8 = undefined;
+                    pf.readExact(start, &b) catch break :blk 0;
+                    break :blk @floatFromInt(b[0]);
+                },
+            },
+        };
     }
-    /// Borrow one bounded original row; no quantization or ownership transfer.
-    /// Reader and Field must refer to the same live, validated image.
+    pub fn trySquaredNorm(self: Reader, f: Field, doc: u32) Error!f64 {
+        std.debug.assert(f.metric == .cosine);
+        const pos = f.start + @as(u64, doc) * f.stride + 1 + @as(u64, f.dimensions) * componentBytes(f.datatype);
+        return @bitCast(self.source.readU64(pos) catch return error.CorruptFile);
+    }
+    pub fn squaredNorm(self: Reader, f: Field, doc: u32) f64 {
+        return self.trySquaredNorm(f, doc) catch 0;
+    }
+    /// Borrow one bounded original row on slice-backed sources; use `readRowBytes`
+    /// when `source` may be file-paged.
     pub fn rowBytes(self: Reader, f: Field, doc: u32) []const u8 {
-        const start = f.start + @as(usize, doc) * f.stride + 1;
-        return self.image[start..][0 .. @as(usize, f.dimensions) * componentBytes(f.datatype)];
+        const start: usize = @intCast(f.start + @as(u64, doc) * f.stride + 1);
+        return self.source.slice[start..][0 .. @as(usize, f.dimensions) * componentBytes(f.datatype)];
+    }
+    pub inline fn readRowBytes(self: Reader, f: Field, doc: u32, buf: []u8) Error![]const u8 {
+        const comp_len = @as(usize, f.dimensions) * componentBytes(f.datatype);
+        const start = f.start + @as(u64, doc) * f.stride + 1;
+        switch (self.source) {
+            .slice => |image| {
+                const s: usize = @intCast(start);
+                return image[s..][0..comp_len];
+            },
+            .file => |pf| {
+                if (comp_len > buf.len) return error.CorruptFile;
+                pf.readExact(start, buf[0..comp_len]) catch return error.CorruptFile;
+                return buf[0..comp_len];
+            },
+        }
+    }
+    pub fn readRowFloats(self: Reader, f: Field, doc: u32, dst: []f32) Error!?[]const f32 {
+        if (doc >= self.num_docs or dst.len < f.dimensions or f.stride > max_row_bytes) return error.CorruptFile;
+        var row_buf: [max_row_bytes]u8 = undefined;
+        const pos = f.start + @as(u64, doc) * f.stride;
+        const raw_row: []const u8 = switch (self.source) {
+            .slice => |image| image[@intCast(pos)..][0..f.stride],
+            .file => |pf| blk: {
+                pf.readExact(pos, row_buf[0..f.stride]) catch return error.CorruptFile;
+                break :blk row_buf[0..f.stride];
+            },
+        };
+        if (raw_row[0] != 1) return null;
+        for (dst[0..f.dimensions], 0..) |*v, i| {
+            const off = 1 + i * componentBytes(f.datatype);
+            v.* = switch (f.datatype) {
+                .float32 => @bitCast(formats.getU32(raw_row, off)),
+                .float16 => @as(f16, @bitCast(formats.getU16(raw_row, off))),
+                .uint8 => @floatFromInt(raw_row[off]),
+            };
+        }
+        return dst[0..f.dimensions];
     }
     pub fn get(self: Reader, arena: Allocator, f: Field, doc: u32) !?[]f32 {
-        if (!self.present(f, doc)) return null;
+        var row_buf: [max_row_bytes]u8 = undefined;
+        const pos = f.start + @as(u64, doc) * f.stride;
+        if (doc >= self.num_docs) return null;
+        const raw_row: []const u8 = switch (self.source) {
+            .slice => |image| image[@intCast(pos)..][0..f.stride],
+            .file => |pf| blk: {
+                pf.readExact(pos, row_buf[0..f.stride]) catch return error.CorruptFile;
+                break :blk row_buf[0..f.stride];
+            },
+        };
+        if (raw_row[0] != 1) return null;
         const row = try arena.alloc(f32, f.dimensions);
-        for (row, 0..) |*v, i| v.* = self.value(f, doc, i);
+        for (row, 0..) |*v, i| {
+            const off = 1 + i * componentBytes(f.datatype);
+            v.* = switch (f.datatype) {
+                .float32 => @bitCast(formats.getU32(raw_row, off)),
+                .float16 => @as(f16, @bitCast(formats.getU16(raw_row, off))),
+                .uint8 => @floatFromInt(raw_row[off]),
+            };
+        }
         return row;
     }
     pub fn score(self: Reader, f: Field, doc: u32, query: []const f32) !f32 {
@@ -401,34 +572,78 @@ pub const Reader = struct {
     }
 };
 
-/// Original rows borrowed from an owner-held read-only mapping. Unlike Reader this
-/// view has no slice-only constructor: its opaque byte pointer is derived from
-/// a real mapping once. The owner must keep that mapping alive and immutable.
-/// Reader metadata must have been validated for this mapped image.
+/// Original rows borrowed from an owner-held read-only mapping or `BlockReader`.
+/// Unlike Reader this view has no slice-only constructor: its backing is derived
+/// from a real `MappedFile` or `BlockReader` owner once.
 pub const ImmutableReader = struct {
     const Image = opaque {};
-    image: *const Image,
-    image_length: usize,
+    const Backing = union(enum) {
+        slice: struct { ptr: *const Image, len: usize },
+        file: io_codec.PagedFile,
+    };
+    backing: Backing,
     num_docs: u32,
     num_fields: u16,
+    has_receipt: bool = false,
+    crc32: u32 = 0,
 
-    pub fn init(mapping: *const directory.MappedFile, source: Reader) Error!ImmutableReader {
-        const bytes = mapping.bytes();
-        const base = @intFromPtr(bytes.ptr);
-        const start = @intFromPtr(source.image.ptr);
-        if (start < base or start - base > bytes.len or source.image.len > bytes.len - (start - base)) return error.CorruptFile;
-        return .{ .image = @ptrCast(source.image.ptr), .image_length = source.image.len, .num_docs = source.num_docs, .num_fields = source.num_fields };
+    pub fn init(owner: anytype, source: Reader) Error!ImmutableReader {
+        const OwnerT = @TypeOf(owner);
+        if (OwnerT == *const directory.MappedFile or OwnerT == *directory.MappedFile) {
+            const src_slice = source.source.sliceOrNull() orelse return error.CorruptFile;
+            const bytes = owner.bytes();
+            const base = @intFromPtr(bytes.ptr);
+            const start = @intFromPtr(src_slice.ptr);
+            if (start < base or start - base > bytes.len or src_slice.len > bytes.len - (start - base)) return error.CorruptFile;
+            return .{ .backing = .{ .slice = .{ .ptr = @ptrCast(src_slice.ptr), .len = src_slice.len } }, .num_docs = source.num_docs, .num_fields = source.num_fields, .has_receipt = source.has_receipt, .crc32 = source.crc32 };
+        }
+        if (OwnerT == *const directory.BlockReader or OwnerT == *directory.BlockReader) {
+            switch (owner.backing) {
+                .empty, .mapped => {
+                    const src_slice = source.source.sliceOrNull() orelse return error.CorruptFile;
+                    const bytes = owner.slice() orelse return error.CorruptFile;
+                    const base = @intFromPtr(bytes.ptr);
+                    const start = @intFromPtr(src_slice.ptr);
+                    if (start < base or start - base > bytes.len or src_slice.len > bytes.len - (start - base)) return error.CorruptFile;
+                    return .{ .backing = .{ .slice = .{ .ptr = @ptrCast(src_slice.ptr), .len = src_slice.len } }, .num_docs = source.num_docs, .num_fields = source.num_fields, .has_receipt = source.has_receipt, .crc32 = source.crc32 };
+                },
+                .file => |of| {
+                    const pf = switch (source.source) {
+                        .file => |f| f,
+                        .slice => return error.CorruptFile,
+                    };
+                    if (pf.file.handle != of.file.handle or pf.base > of.size or pf.size > of.size - pf.base) return error.CorruptFile;
+                    return .{ .backing = .{ .file = pf }, .num_docs = source.num_docs, .num_fields = source.num_fields, .has_receipt = source.has_receipt, .crc32 = source.crc32 };
+                },
+            }
+        }
+        @compileError("ImmutableReader.init requires *const MappedFile or *const BlockReader");
     }
+
+    pub inline fn isSlice(self: ImmutableReader) bool {
+        return self.backing == .slice;
+    }
+
     /// Downgrading to checked borrowing is safe; no inverse slice-only upgrade
     /// exists. Used by original-value copying, not by the scoring hot loop.
     pub inline fn reader(self: ImmutableReader) Reader {
-        return .{ .image = @as([*]const u8, @ptrCast(self.image))[0..self.image_length], .num_docs = self.num_docs, .num_fields = self.num_fields };
+        const src: io_codec.ByteSource = switch (self.backing) {
+            .slice => |s| .{ .slice = @as([*]const u8, @ptrCast(s.ptr))[0..s.len] },
+            .file => |pf| .{ .file = pf },
+        };
+        return .{ .source = src, .num_docs = self.num_docs, .num_fields = self.num_fields, .has_receipt = self.has_receipt, .crc32 = self.crc32 };
     }
     pub inline fn field(self: ImmutableReader, fid: u16) ?Reader.Field {
         return self.reader().field(fid);
     }
     pub inline fn rowBytes(self: ImmutableReader, f: Reader.Field, doc: u32) []const u8 {
         return self.reader().rowBytes(f, doc);
+    }
+    pub inline fn readRowBytes(self: ImmutableReader, f: Reader.Field, doc: u32, buf: []u8) Error![]const u8 {
+        return self.reader().readRowBytes(f, doc, buf);
+    }
+    pub inline fn trySquaredNorm(self: ImmutableReader, f: Reader.Field, doc: u32) Error!f64 {
+        return self.reader().trySquaredNorm(f, doc);
     }
     pub inline fn squaredNorm(self: ImmutableReader, f: Reader.Field, doc: u32) f64 {
         return self.reader().squaredNorm(f, doc);
@@ -460,12 +675,23 @@ pub const ImmutableReader = struct {
         if (f.metric != metric or f.datatype != datatype) return error.CorruptFile;
         const query = try PreparedQuery.init(values, f.dimensions, metric);
         const raw8_norm: f64 = if (datatype == .uint8 and metric == .cosine) try storedSquaredNormU8(values) else 0;
-        const length = std.math.mul(usize, self.num_docs, f.stride) catch return error.CorruptFile;
-        if (f.start > self.image_length or length > self.image_length - f.start) return error.CorruptFile;
-        const rows = self.reader().image[f.start..][0..length];
+        const length = std.math.mul(u64, self.num_docs, f.stride) catch return error.CorruptFile;
+        const rows_backing: PreparedRows(metric, datatype).RowsBacking = switch (self.backing) {
+            .slice => |s| blk: {
+                const start_u = std.math.cast(usize, f.start) orelse return error.CorruptFile;
+                const len_u = std.math.cast(usize, length) orelse return error.CorruptFile;
+                if (start_u > s.len or len_u > s.len - start_u) return error.CorruptFile;
+                const rows = @as([*]const u8, @ptrCast(s.ptr))[start_u .. start_u + len_u];
+                break :blk .{ .slice = .{ .ptr = @ptrCast(rows.ptr), .len = rows.len } };
+            },
+            .file => |pf| blk: {
+                if (f.start > pf.size or length > pf.size - f.start) return error.CorruptFile;
+                const next_base = std.math.add(u64, pf.base, f.start) catch return error.CorruptFile;
+                break :blk .{ .file = .{ .io = pf.io, .file = pf.file, .base = next_base, .size = length } };
+            },
+        };
         return .{
-            .rows = @ptrCast(rows.ptr),
-            .rows_length = rows.len,
+            .rows = rows_backing,
             .dimensions = f.dimensions,
             .num_docs = self.num_docs,
             .values = query.values.ptr,
@@ -521,8 +747,11 @@ pub const PreparedScorer = union(enum) {
 pub fn PreparedRows(comptime metric: Metric, comptime datatype: Datatype) type {
     return struct {
         pub const prepared_metric = metric;
-        rows: *const ImmutableReader.Image,
-        rows_length: usize,
+        pub const RowsBacking = union(enum) {
+            slice: struct { ptr: *const ImmutableReader.Image, len: usize },
+            file: io_codec.PagedFile,
+        };
+        rows: RowsBacking,
         dimensions: u16,
         num_docs: u32,
         values: [*]const f32,
@@ -539,20 +768,34 @@ pub fn PreparedRows(comptime metric: Metric, comptime datatype: Datatype) type {
         }
         pub inline fn prefetch(self: *const @This(), doc: u32) void {
             if (doc >= self.num_docs) return;
-            const stride = self.resolvedStride();
-            const base = @as([*]const u8, @ptrCast(self.rows)) + @as(usize, doc) * stride;
-            @prefetch(base, .{ .rw = .read, .locality = 1, .cache = .data });
-            if (stride > 128) @prefetch(base + 128, .{ .rw = .read, .locality = 1, .cache = .data });
-            if (stride > 256) @prefetch(base + 256, .{ .rw = .read, .locality = 1, .cache = .data });
-            if (stride > 384) @prefetch(base + 384, .{ .rw = .read, .locality = 1, .cache = .data });
+            switch (self.rows) {
+                .slice => |s| {
+                    const stride = self.resolvedStride();
+                    const base = @as([*]const u8, @ptrCast(s.ptr)) + @as(usize, doc) * stride;
+                    @prefetch(base, .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (stride > 128) @prefetch(base + 128, .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (stride > 256) @prefetch(base + 256, .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (stride > 384) @prefetch(base + 384, .{ .rw = .read, .locality = 1, .cache = .data });
+                },
+                .file => {},
+            }
         }
 
         pub inline fn scoreWide(self: *const @This(), doc: u32) !f64 {
             if (doc >= self.num_docs) return error.InvalidVector;
             const stride = self.resolvedStride();
-            const bytes = @as([*]const u8, @ptrCast(self.rows))[0..self.rows_length];
-            const row = bytes[@as(usize, doc) * stride ..][0..stride];
-            return self.scoreResolvedRow(false, row);
+            switch (self.rows) {
+                .slice => |s| {
+                    const bytes = @as([*]const u8, @ptrCast(s.ptr))[0..s.len];
+                    const row = bytes[@as(usize, doc) * stride ..][0..stride];
+                    return self.scoreResolvedRow(false, row);
+                },
+                .file => |pf| {
+                    var row_buf: [max_row_bytes]u8 = undefined;
+                    pf.readExact(@as(u64, doc) * stride, row_buf[0..stride]) catch return error.CorruptFile;
+                    return self.scoreResolvedRow(false, row_buf[0..stride]);
+                },
+            }
         }
 
         pub inline fn maxRangeWide(self: *const @This(), first: u32, count: u32, guard: anytype) !f64 {
@@ -566,19 +809,81 @@ pub fn PreparedRows(comptime metric: Metric, comptime datatype: Datatype) type {
             return self.maxRangeWideImpl(true, first, count, guard);
         }
 
+        /// Score all query rows against one document's token range `[first, first + count)`.
+        /// For `.file` (paged / `on_disk` / encrypted) backings, reads each document token
+        /// chunk once into stack scratch and updates all query-row maxima in one pass,
+        /// avoiding `Q`-fold redundant `pread` / decryption syscalls while preserving
+        /// bit-identical `f64` summation order and exact per-pair work accounting.
+        pub fn sumMaxRangeWide(comptime validated: bool, query_rows: []const @This(), first: u32, count: u32, guard: anytype) !f64 {
+            if (query_rows.len == 0) return 0;
+            if (query_rows[0].rows == .slice or query_rows.len == 1 or query_rows.len > 256) {
+                var sum: f64 = 0;
+                for (query_rows) |*qr| sum += try qr.maxRangeWideImpl(validated, first, count, guard);
+                return sum;
+            }
+            const first_qr = &query_rows[0];
+            if (!validated and (count == 0 or first >= first_qr.num_docs or count > first_qr.num_docs - first)) return error.InvalidVector;
+            const stride = first_qr.resolvedStride();
+            const pf = first_qr.rows.file;
+
+            var bests: [256]f64 = undefined;
+            for (bests[0..query_rows.len]) |*b| b.* = -std.math.inf(f64);
+
+            var chunk_buf: [2 * max_row_bytes]u8 = undefined;
+            const batch_cap: usize = @max(@as(usize, 1), chunk_buf.len / stride);
+            var done: usize = 0;
+            while (done < count) {
+                const batch: usize = @min(batch_cap, @as(usize, count) - done);
+                pf.readExact(@as(u64, first + @as(u32, @intCast(done))) * stride, chunk_buf[0 .. batch * stride]) catch return error.CorruptFile;
+                for (query_rows, 0..) |*qr, q_idx| {
+                    var best = bests[q_idx];
+                    for (0..batch) |i| {
+                        try guard.beforeScore();
+                        best = @max(best, try qr.scoreResolvedRow(validated, chunk_buf[i * stride ..][0..stride]));
+                    }
+                    bests[q_idx] = best;
+                }
+                done += batch;
+            }
+
+            var sum: f64 = 0;
+            for (bests[0..query_rows.len]) |b| sum += b;
+            return sum;
+        }
+
         inline fn maxRangeWideImpl(self: *const @This(), comptime validated: bool, first: u32, count: u32, guard: anytype) !f64 {
             if (!validated and (count == 0 or first >= self.num_docs or count > self.num_docs - first)) return error.InvalidVector;
             const stride = self.resolvedStride();
-            const bytes = @as([*]const u8, @ptrCast(self.rows))[0..self.rows_length];
-            var start = @as(usize, first) * stride;
-            var best = -std.math.inf(f64);
-            for (0..count) |_| {
-                try guard.beforeScore();
-                const row = bytes[start..][0..stride];
-                best = @max(best, try self.scoreResolvedRow(validated, row));
-                start += stride;
+            switch (self.rows) {
+                .slice => |s| {
+                    const bytes = @as([*]const u8, @ptrCast(s.ptr))[0..s.len];
+                    var start = @as(usize, first) * stride;
+                    var best = -std.math.inf(f64);
+                    for (0..count) |_| {
+                        try guard.beforeScore();
+                        const row = bytes[start..][0..stride];
+                        best = @max(best, try self.scoreResolvedRow(validated, row));
+                        start += stride;
+                    }
+                    return best;
+                },
+                .file => |pf| {
+                    var chunk_buf: [2 * max_row_bytes]u8 = undefined;
+                    const batch_cap = @max(@as(usize, 1), chunk_buf.len / stride);
+                    var best = -std.math.inf(f64);
+                    var done: usize = 0;
+                    while (done < count) {
+                        const batch: usize = @min(batch_cap, @as(usize, count) - done);
+                        pf.readExact(@as(u64, first + @as(u32, @intCast(done))) * stride, chunk_buf[0 .. batch * stride]) catch return error.CorruptFile;
+                        for (0..batch) |i| {
+                            try guard.beforeScore();
+                            best = @max(best, try self.scoreResolvedRow(validated, chunk_buf[i * stride ..][0..stride]));
+                        }
+                        done += batch;
+                    }
+                    return best;
+                },
             }
-            return best;
         }
 
         inline fn resolvedStride(self: *const @This()) usize {
@@ -622,14 +927,27 @@ fn storedSquaredNormU8(values: []const f32) Error!f64 {
 }
 
 fn scoreOriginal(source: anytype, f: Reader.Field, doc: u32, query: PreparedQuery) !f32 {
-    if (doc >= source.num_docs or !source.present(f, doc) or query.values.len != f.dimensions or query.metric != f.metric) return error.InvalidVector;
+    if (doc >= source.num_docs or query.values.len != f.dimensions or query.metric != f.metric) return error.InvalidVector;
     var resolved_query = query;
     if (f.datatype == .uint8 and f.metric == .cosine) resolved_query.squared_norm = try storedSquaredNormU8(query.values);
     const checked = @TypeOf(source) == Reader;
-    const bytes = if (checked) source.image else source.reader().image;
-    const start = f.start + @as(usize, doc) * f.stride + 1;
-    const length = @as(usize, f.dimensions) * componentBytes(f.datatype) + @as(usize, if (!checked and f.metric == .cosine) 8 else 0);
-    return scoreRow(checked, f.datatype, bytes[start..][0..length], &resolved_query);
+    const reader_view: Reader = if (checked) source else source.reader();
+    const pos = f.start + @as(u64, doc) * f.stride;
+    const comp_len = @as(usize, f.dimensions) * componentBytes(f.datatype);
+    const length = comp_len + @as(usize, if (!checked and f.metric == .cosine) 8 else 0);
+    switch (reader_view.source) {
+        .slice => |bytes| {
+            const p: usize = @intCast(pos);
+            if (bytes[p] != 1) return error.InvalidVector;
+            return scoreRow(checked, f.datatype, bytes[p + 1 ..][0..length], &resolved_query);
+        },
+        .file => |pf| {
+            var row_buf: [max_row_bytes]u8 = undefined;
+            pf.readExact(pos, row_buf[0 .. 1 + length]) catch return error.CorruptFile;
+            if (row_buf[0] != 1) return error.InvalidVector;
+            return scoreRow(checked, f.datatype, row_buf[1..][0..length], &resolved_query);
+        },
+    }
 }
 
 /// One arithmetic/error policy for checked bytes and owner-bound originals.

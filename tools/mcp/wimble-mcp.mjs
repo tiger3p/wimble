@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const SERVER_INFO = {
   name: "wimble-mcp",
-  version: "0.2.2",
+  version: "0.3.0",
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -110,13 +110,13 @@ const TOOLS = [
   },
   {
     name: "knn",
-    description: "Run dense HNSW/flat or sparse vector nearest-neighbor search against a Wimble index.",
+    description: "Run dense HNSW/flat, sparse, or multi-vector (MUVERA) nearest-neighbor search against a Wimble index.",
     inputSchema: {
       type: "object",
       properties: {
         index_dir: { type: "string" },
         field: { type: "string", description: "Vector field name" },
-        values: { type: "array", items: { type: "number" }, description: "Dense vector or sparse values" },
+        values: { type: "array", description: "1-D number[] for dense/sparse, or 2-D number[][] for multi_dense (MUVERA)" },
         indices: { type: "array", items: { type: "integer" }, description: "Optional sparse vector indices" },
         filter: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 1000, default: 10 },
@@ -127,14 +127,15 @@ const TOOLS = [
   },
   {
     name: "hybrid",
-    description: "Run BM25 + dense vector Reciprocal Rank Fusion (RRF) hybrid search.",
+    description: "Run BM25 + vector (dense, sparse, or multi-vector MUVERA) Reciprocal Rank Fusion (RRF) hybrid search.",
     inputSchema: {
       type: "object",
       properties: {
         index_dir: { type: "string" },
         query: { type: "string" },
         field: { type: "string" },
-        values: { type: "array", items: { type: "number" } },
+        values: { type: "array", description: "1-D number[] for dense/sparse, or 2-D number[][] for multi_dense (MUVERA)" },
+        indices: { type: "array", items: { type: "integer" }, description: "Optional sparse vector indices" },
         filter: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 1000, default: 10 },
         rrf_k: { type: "number", default: 60 },
@@ -231,15 +232,17 @@ async function callTool(name, input = {}) {
       if (typeof input.query !== "string" || typeof input.field !== "string" || !Array.isArray(input.values)) {
         throw new Error("query, field, and values are required");
       }
+      const vec = {
+        field: input.field,
+        values: input.values,
+        mode: typeof input.mode === "string" ? input.mode : "automatic",
+        hybrid: { rrf_k: typeof input.rrf_k === "number" ? input.rrf_k : 60 },
+      };
+      if (Array.isArray(input.indices)) vec.indices = input.indices;
       const req = {
         query: input.query,
         limit: typeof input.limit === "number" ? input.limit : 10,
-        vector: {
-          field: input.field,
-          values: input.values,
-          mode: typeof input.mode === "string" ? input.mode : "automatic",
-          hybrid: { rrf_k: typeof input.rrf_k === "number" ? input.rrf_k : 60 },
-        },
+        vector: vec,
       };
       if (typeof input.filter === "string" && input.filter.length > 0) req.filter = input.filter;
       return runWimble(["search", dir, "--json", "-"], JSON.stringify(req));

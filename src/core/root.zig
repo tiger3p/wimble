@@ -53,6 +53,7 @@ pub const similarity = @import("query/score/similarity.zig");
 pub const ann = @import("vector/hnsw.zig");
 pub const vector_index = @import("vector/index.zig");
 pub const vector_config = @import("vector/config.zig");
+pub const vector_muvera = @import("vector/muvera.zig");
 pub const vector_search = @import("vector/search.zig");
 pub const vector_matrix = @import("vector/matrix.zig");
 pub const explanation = @import("query/inspect/explanation.zig");
@@ -181,6 +182,7 @@ test {
     _ = @import("model/document.zig");
     _ = @import("vector/binary.zig");
     _ = @import("vector/scalar8.zig");
+    _ = @import("vector/muvera.zig");
 }
 
 test {

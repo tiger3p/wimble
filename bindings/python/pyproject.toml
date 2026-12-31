@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wimble"
-version = "0.2.2"
-description = "In-process embedded full-text, vector (HNSW/sparse), and aggregation search engine powered by Wimble (Zig)"
+version = "0.3.0"
+description = "In-process embedded full-text, vector (HNSW/sparse/MUVERA multi-vector), and aggregation search engine powered by Wimble (Zig)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-keywords = ["wimble", "search", "bm25", "vector-search", "hnsw", "embedded", "full-text", "zig"]
+keywords = ["wimble", "search", "bm25", "vector-search", "hnsw", "colbert", "muvera", "multi-vector", "embedded", "full-text", "zig"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",

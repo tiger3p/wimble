@@ -37,7 +37,7 @@ That single-shard kernel now lives here under the MIT license so anyone building
 | --- | --- |
 | **Field types** | `text`, `string` (keyword), `u64`, `i64`, `f64`, `f32`, `boolean`, `date`, `binary`, `ip`, `point` / `i64_point` / `u64_point`, `geo_point`, `geo_shape`, `json`, `vector` (dense / sparse / multi-dense) |
 | **Queries and ranking** | Boolean (`AND`/`OR`/`NOT`), phrase and slop, intervals and spans, prefix, fuzzy, regex DFA, numeric/date/IP/spatial ranges, JSON path queries, Block-Max WAND/BMW pruning, BM25 and custom scorers, highlighting, suggest, GBDT reranking |
-| **Vectors and hybrid** | Exact scan, HNSW (FP32 / scalar8 / binary quantization), multi-dense, sparse WAND, RRF and weighted hybrid fusion |
+| **Vectors and hybrid** | Exact scan, HNSW (FP32 / scalar8 / binary / product8 / rotated4 quantization), multi-dense (MUVERA FDE + exact MaxSim rescoring), sparse WAND/IDF, `on_disk` zero-`mmap` rescoring, RRF and weighted hybrid fusion |
 | **Columns and updates** | Fast docvalues, optional `filter_index`, multi-field sort, keyset pagination, copy-on-write `ValueImage` / `PreparedRow` column updates |
 | **Aggregations** | Terms, numeric stats, ranges, histogram, date-histogram (IANA timezones), t-digest percentiles, HyperLogLog cardinality, top-hits, composite, pipeline |
 | **Multilingual analysis** | Composable `CharFilter -> Tokenizer -> TokenFilter` pipeline, Unicode tokenization, Snowball stemmers, synonyms, n-gram/edge-n-gram, built-in CJK support, versioned external `Provider` API, C ABI v1 plugin header, opt-in `bmo-ko` integration |
@@ -87,20 +87,21 @@ Use Wimble directly from Python, CLI, MCP, C, or Zig:
   ```
 - **Zig package (Zig `0.17.1`, pure Zig, zero C deps)**:
   ```sh
-  zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
+  zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
   ```
 
 ---
 
-## Current boundaries (`v0.2.2`)
+## Current boundaries (`v0.3.0`)
 
 Wimble is still early. Please keep these boundaries in mind before adopting it:
 
 - **Pre-1.0 format and API**: On-disk segment layouts and public Zig APIs may change across `0.x` releases.
 - **Single-shard scope**: Replication, consensus, routing, and network serving are intentionally left to higher layers.
-- **Memory-resident vector graphs**: Text postings, stored fields, columns, COW overlays, spatial KD-trees, and payload filter indexes all support zero-`mmap` positional paging (`Directory.paged_blocks`), whereas active vector columns and HNSW graphs remain RAM-resident for low-latency traversal.
+- **Vector paging vs. disk-native graphs**: Every segment file—including `.vector`, `.hnsw`, and `.vextra`—now supports zero-`mmap` positional paging (`Directory.paged_blocks`, or opt-in `vector_index.on_disk = true` for original vectors in plaintext mode). That lets encrypted backends and larger-than-RAM corpora avoid whole-file `mmap`, while keeping in mind that HNSW graph traversal still relies on random reads (OS page cache or user-space block cache) rather than a disk-native graph layout like DiskANN.
+- **Multi-vector storage trade-off**: `algorithm = .muvera` encodes variable-length `multi_dense` token matrices into a fixed-dimensional FDE vector (`2,560d` by default, `10 KiB`/doc in `float32`) alongside original token rows for exact MaxSim rescoring, trading extra index space for sub-second builds and millisecond ANN search.
 - **Zig version**: Built and tested on **Zig `0.17.1`** ([`mise.toml`](mise.toml)).
-- **Large disk-bound scale**: Verified against 850+ tests and Wikipedia/vector corpora (see [`docs/benchmarks.md`](docs/benchmarks.md)), while multi-hundred-million-document disk-bound workloads still need more real-world testing.
+- **Large disk-bound scale**: Verified against 870+ tests and Wikipedia/vector corpora (see [`docs/benchmarks.md`](docs/benchmarks.md)), while multi-hundred-million-document disk-bound workloads still need more real-world testing.
 - **Optional `bmo-ko`**: The default package is pure Zig with zero C dependencies. Enabling `-Dbmo_ko=true` lazily fetches [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko) and links its prebuilt `libbmo` library (`libc` is only required when opted in).
 
 ---
@@ -112,7 +113,7 @@ Wimble is still early. Please keep these boundaries in mind before adopting it:
 Requires **Zig `0.17.1`**.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
 ```
 
 Wire the module in `build.zig`:
@@ -197,7 +198,7 @@ const hybrid_hits = try reader.hybrid(arena, lexical, embedding, &query_vec, 3, 
 
 ### 4. Python, CLI, C ABI, and MCP
 
-- **Python (`bindings/python/`)**: Native `cp311-abi3` C extension over `include/wimble.h` binary C ABI v1 — zero JSON on hot paths, zero-copy `float32`/`uint32` buffer protocol (`numpy.ndarray`, `array('f')`, `memoryview`), GIL released around queries and batch ingest, lock-free concurrent `Reader`, and reusable `PreparedQuery`. On Apple M1 (`ReleaseFast`, 10,000 docs, 128-dim HNSW): `26.2 us` p50 `search_prepared` (`fetch_docs=False`), `7.1 us` p50 `agg_stats`, `318 us` p50 128-dim `knn`, `66,100 QPS` across 4 Python threads. See [`bindings/python/README.md`](bindings/python/README.md).
+- **Python (`bindings/python/`)**: Native `cp311-abi3` C extension over `include/wimble.h` binary C ABI v1 — zero JSON on hot paths, zero-copy 1-D and 2-D `(rows, dim)` `float32`/`uint32` buffer protocol (`numpy.ndarray`, `array('f')`, `memoryview`) for dense, sparse, and MUVERA multi-vector search, GIL released around queries and batch ingest, lock-free concurrent `Reader`, and reusable `PreparedQuery`. On Apple M1 (`ReleaseFast`, 10,000 docs, 128-dim HNSW): `26.2 us` p50 `search_prepared` (`fetch_docs=False`), `7.1 us` p50 `agg_stats`, `318 us` p50 128-dim `knn`, `66,100 QPS` across 4 Python threads. See [`bindings/python/README.md`](bindings/python/README.md).
 - **CLI (`wimble`)**: Pure-Zig standalone binary (`init`, `add`, `search`, `knn`, `hybrid`, `delete`, `optimize`, `stats`, `schema`, `check`, `version`).
 - **C ABI v1 (`include/wimble.h`, `libwimble`)**: Lock-free `WimbleReader`, per-thread reusable `WimbleWorkspace`, `WimblePreparedQuery`, and direct binary `WimbleFieldInput` / `const float*` vector calls (`zig build c-lib`).
 - **MCP (`tools/mcp/`)**: Zero-dependency stdio server (`npx -y wimble-mcp`) exposing local index creation, document ingestion, BM25/KNN/hybrid search, optimization, and integrity checks. See [`tools/mcp/README.md`](tools/mcp/README.md).

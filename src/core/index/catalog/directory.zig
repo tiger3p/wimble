@@ -600,7 +600,14 @@ pub const Directory = struct {
     /// Open a block-oriented random-access reader. Uses zero-copy `MappedFile`
     /// on `.ram` and plaintext disk, or positional file reads when `paged_blocks` is set.
     pub fn openBlockReader(self: *const Directory, segid: []const u8, ext: []const u8) !BlockReader {
-        if (self.ram != null or !self.paged_blocks) {
+        return self.openBlockReaderMode(segid, ext, false);
+    }
+
+    /// Like `openBlockReader`, with `force_paged = true` opting disk files into
+    /// zero-`mmap` positional reads even when `Directory.paged_blocks` is false
+    /// (e.g. `vector_index.on_disk = true` original vectors).
+    pub fn openBlockReaderMode(self: *const Directory, segid: []const u8, ext: []const u8, force_paged: bool) !BlockReader {
+        if (self.ram != null or (!self.paged_blocks and !force_paged)) {
             const mapped = try self.mapSegmentFile(segid, ext);
             return .{ .backing = .{ .mapped = mapped } };
         }

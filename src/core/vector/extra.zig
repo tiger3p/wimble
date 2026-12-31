@@ -2,6 +2,8 @@
 //! Original dense values remain in vectors; multivector originals are retained here.
 const index_mod = @import("../testing/index.zig");
 const formats = @import("../storage/formats.zig");
+const io_codec = @import("../storage/io.zig");
+const checksum_mod = @import("../storage/checksum.zig");
 const rotated = @import("rotated.zig");
 const product = @import("product.zig");
 const scalar8 = @import("scalar8.zig");
@@ -12,6 +14,7 @@ const config_mod = @import("config.zig");
 const schema_mod = @import("../model/schema.zig");
 const execution_mod = @import("../runtime/execution.zig");
 const hnsw_mod = @import("hnsw.zig");
+const muvera_mod = @import("muvera.zig");
 
 // Test-only module dependencies.
 const lib_mod = @import("../root.zig");
@@ -47,18 +50,19 @@ pub const Rows = union(enum) {
         };
     }
 
-    fn denseAt(self: Rows, ordinal: usize, dimensions: u16) !?DenseRow {
+    fn denseAt(self: Rows, ordinal: usize, dimensions: u16, scratch: *[4096]f32) !?DenseRow {
         return switch (self) {
             .inputs => |rows| if (rows[ordinal]) |input| switch (input) {
                 .dense => |values| .{ .slice = values },
                 else => error.InvalidVector,
             } else null,
             .dense => |rows| if (rows.present[ordinal]) .{ .slice = rows.values[ordinal * dimensions ..][0..dimensions] } else null,
-            .mapped_dense => |rows| if (rows.reader.present(rows.field, @intCast(ordinal))) .{ .mapped = .{ .reader = rows.reader, .field = rows.field, .doc = @intCast(ordinal) } } else null,
+            .mapped_dense => |rows| if (try rows.reader.readRowFloats(rows.field, @intCast(ordinal), scratch[0..dimensions])) |vals| .{ .slice = vals } else null,
         };
     }
 };
-pub const Column = struct { field: u16, kind: Kind, dimensions: u16, metric: vectors.Metric, datatype: Datatype = .float32, quantization: Quantization = .none, rows: Rows, hnsw: ?config_mod.Hnsw = null };
+pub const MuveraBuild = struct { muvera: config_mod.Muvera, hnsw: config_mod.Hnsw };
+pub const Column = struct { field: u16, kind: Kind, dimensions: u16, metric: vectors.Metric, datatype: Datatype = .float32, quantization: Quantization = .none, rows: Rows, hnsw: ?config_mod.Hnsw = null, muvera: ?MuveraBuild = null };
 pub fn expected(schema: *const schema_mod.Schema) bool {
     for (schema.fields.items) |def| if (def.type == .vector and (def.vector_kind != .dense or def.vector_index.quantization != .none)) return true;
     return false;
@@ -79,22 +83,15 @@ pub fn navigationRowBytes(quantization: Quantization, dimensions: u16) usize {
     };
 }
 
-const DenseRow = union(enum) {
+const DenseRow = struct {
     slice: []const f32,
-    mapped: struct { reader: vectors.Reader, field: vectors.Reader.Field, doc: u32 },
 
     fn count(self: DenseRow) usize {
-        return switch (self) {
-            .slice => |values| values.len,
-            .mapped => |row| row.field.dimensions,
-        };
+        return self.slice.len;
     }
 
     pub fn component(self: DenseRow, dimension: usize) f32 {
-        return switch (self) {
-            .slice => |values| values[dimension],
-            .mapped => |row| row.reader.value(row.field, row.doc, dimension),
-        };
+        return self.slice[dimension];
     }
 };
 
@@ -475,7 +472,7 @@ const MultiBuildDistance = struct {
     }
 };
 
-pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) !void {
+pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) anyerror!void {
     if (columns.len > std.math.maxInt(u16)) return error.InvalidVector;
     try formats.writeHeader(out, a, magic);
     try formats.putU32(out, a, docs);
@@ -494,6 +491,7 @@ pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) 
         previous = column.field;
         if (column.kind == .dense and column.quantization == .none) return error.InvalidVector;
         if (column.kind == .sparse and column.quantization != .none) return error.InvalidVector;
+        if (column.muvera != null and (column.kind != .multi_dense or column.hnsw != null or (column.metric != .dot and column.metric != .cosine))) return error.InvalidVector;
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(a);
         var row_data: std.ArrayList(u8) = .empty;
@@ -504,13 +502,14 @@ pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) 
         defer row_values.deinit(a);
         var row_docs: std.ArrayList(u32) = .empty;
         defer row_docs.deinit(a);
+        var dense_scratch: [4096]f32 = undefined;
         var trainer = product.Trainer{ .allocator = a, .dimensions = column.dimensions, .metric = column.metric };
         defer trainer.deinit();
-        const book: []const f32 = if (column.quantization == .product8) trained: {
+        const book: []const f32 = if (column.quantization == .product8 and column.muvera == null) trained: {
             for (0..docs) |doc| {
                 try execution_mod.charge(1);
                 if (column.kind == .dense) {
-                    if (try column.rows.denseAt(doc, column.dimensions)) |row| {
+                    if (try column.rows.denseAt(doc, column.dimensions, &dense_scratch)) |row| {
                         try validateDenseRow(row, column.dimensions, column.metric, column.datatype);
                         try trainer.add(row, 0, column.datatype);
                     }
@@ -527,7 +526,7 @@ pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) 
             try execution_mod.charge(1);
             try formats.putU64(&body, a, row_data.items.len);
             if (column.kind == .dense) {
-                const row = (try column.rows.denseAt(ordinal, column.dimensions)) orelse continue;
+                const row = (try column.rows.denseAt(ordinal, column.dimensions, &dense_scratch)) orelse continue;
                 try validateDenseRow(row, column.dimensions, column.metric, column.datatype);
                 try appendQuantizedRow(&row_data, a, column.quantization, column.dimensions, column.metric, column.datatype, book, row);
                 continue;
@@ -627,36 +626,116 @@ pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) 
                 try vectors.write(&rows_image, a, @intCast(row_docs.items.len), &.{.{ .field_id = column.field, .dimensions = column.dimensions, .metric = column.metric, .datatype = column.datatype, .values = row_values.items, .present = present }});
                 try formats.putU64(&body, a, rows_image.items.len);
                 try body.appendSlice(a, rows_image.items);
-                if (column.quantization != .none) {
-                    try formats.putU64(&body, a, row_docs.items.len * navigationRowBytes(column.quantization, column.dimensions) + (if (column.quantization == .product8) product.bookBytes(column.dimensions) else @as(usize, 0)));
-                    for (0..row_docs.items.len) |row| {
-                        const values = row_values.items[row * column.dimensions ..][0..column.dimensions];
-                        try appendQuantizedRow(&body, a, column.quantization, column.dimensions, column.metric, column.datatype, book, .{ .slice = values });
-                    }
-                    if (column.quantization == .product8) {
-                        var list = formats.ListSink{ .list = &body, .gpa = a };
-                        var sink = list.sink();
-                        try product.writeBook(&sink, book);
-                    }
-                }
-
-                var graph: std.ArrayList(u8) = .empty;
-                defer graph.deinit(a);
-                if (column.hnsw) |config| {
+                if (column.muvera) |mbuild| {
+                    try mbuild.muvera.validate();
+                    try mbuild.hnsw.validate();
                     const inputs = switch (column.rows) {
                         .inputs => |rows| rows,
                         .dense, .mapped_dense => return error.InvalidVector,
                     };
+                    var encoder = try muvera_mod.Encoder.init(a, mbuild.muvera, column.dimensions, column.metric, column.datatype);
+                    defer encoder.deinit(a);
+                    const fde_dims = encoder.fde_dims;
+
+                    try body.append(a, mbuild.muvera.num_repetitions);
+                    try body.append(a, mbuild.muvera.simhash_projections);
+                    try formats.putU16(&body, a, mbuild.muvera.projection_dimensions);
+                    try formats.putU16(&body, a, fde_dims);
+                    try formats.putU16(&body, a, 0);
+                    try formats.putU64(&body, a, mbuild.muvera.seed);
+
+                    const fde_values = try a.alloc(f32, @as(usize, docs) * fde_dims);
+                    defer a.free(fde_values);
+                    const fde_present = try a.alloc(bool, docs);
+                    defer a.free(fde_present);
+                    for (0..docs) |ordinal| {
+                        const dst = fde_values[ordinal * fde_dims ..][0..fde_dims];
+                        if (inputs[ordinal]) |inp| {
+                            fde_present[ordinal] = true;
+                            try encoder.encodeDocument(a, inp.multi_dense, dst);
+                        } else {
+                            fde_present[ordinal] = false;
+                            @memset(dst, 0);
+                        }
+                    }
+
+                    var fde_vec_img: std.ArrayList(u8) = .empty;
+                    defer fde_vec_img.deinit(a);
+                    try vectors.write(&fde_vec_img, a, docs, &.{.{
+                        .field_id = column.field,
+                        .dimensions = fde_dims,
+                        .metric = .dot,
+                        .datatype = .float32,
+                        .values = fde_values,
+                        .present = fde_present,
+                    }});
+                    try formats.putU64(&body, a, fde_vec_img.items.len);
+                    try body.appendSlice(a, fde_vec_img.items);
+
+                    if (column.quantization == .none) {
+                        try formats.putU64(&body, a, 0);
+                    } else {
+                        var fde_quant_img: std.ArrayList(u8) = .empty;
+                        defer fde_quant_img.deinit(a);
+                        try write(&fde_quant_img, a, docs, &.{.{
+                            .field = column.field,
+                            .kind = .dense,
+                            .dimensions = fde_dims,
+                            .metric = .dot,
+                            .datatype = .float32,
+                            .quantization = column.quantization,
+                            .rows = .{ .dense = .{ .values = fde_values, .present = fde_present } },
+                        }});
+                        try formats.putU64(&body, a, fde_quant_img.items.len);
+                        try body.appendSlice(a, fde_quant_img.items);
+                    }
+
+                    const fde_vr = try vectors.Reader.initTrusted(fde_vec_img.items);
+                    var graph: std.ArrayList(u8) = .empty;
+                    defer graph.deinit(a);
                     var list_sink = formats.ListSink{ .list = &graph, .gpa = a };
                     var sink = list_sink.sink();
-                    try hnsw_mod.writeScored(a, &sink, column.field, column.dimensions, column.metric, config, MultiBuildSource{ .rows = inputs, .dimensions = column.dimensions, .metric = column.metric, .datatype = column.datatype });
+                    try hnsw_mod.writeFields(a, &sink, fde_vr, &.{.{
+                        .fid = column.field,
+                        .options = mbuild.hnsw,
+                        .binary_shortcuts = false,
+                        .quantization = column.quantization,
+                    }});
+                    try formats.putU64(&body, a, graph.items.len);
+                    try body.appendSlice(a, graph.items);
+                } else {
+                    if (column.quantization != .none) {
+                        try formats.putU64(&body, a, row_docs.items.len * navigationRowBytes(column.quantization, column.dimensions) + (if (column.quantization == .product8) product.bookBytes(column.dimensions) else @as(usize, 0)));
+                        for (0..row_docs.items.len) |row| {
+                            const values = row_values.items[row * column.dimensions ..][0..column.dimensions];
+                            try appendQuantizedRow(&body, a, column.quantization, column.dimensions, column.metric, column.datatype, book, .{ .slice = values });
+                        }
+                        if (column.quantization == .product8) {
+                            var list = formats.ListSink{ .list = &body, .gpa = a };
+                            var sink = list.sink();
+                            try product.writeBook(&sink, book);
+                        }
+                    }
+
+                    var graph: std.ArrayList(u8) = .empty;
+                    defer graph.deinit(a);
+                    if (column.hnsw) |config| {
+                        const inputs = switch (column.rows) {
+                            .inputs => |rows| rows,
+                            .dense, .mapped_dense => return error.InvalidVector,
+                        };
+                        var list_sink = formats.ListSink{ .list = &graph, .gpa = a };
+                        var sink = list_sink.sink();
+                        try hnsw_mod.writeScored(a, &sink, column.field, column.dimensions, column.metric, config, MultiBuildSource{ .rows = inputs, .dimensions = column.dimensions, .metric = column.metric, .datatype = column.datatype });
+                    }
+                    try formats.putU64(&body, a, graph.items.len);
+                    try body.appendSlice(a, graph.items);
                 }
-                try formats.putU64(&body, a, graph.items.len);
-                try body.appendSlice(a, graph.items);
             },
         }
         try formats.putU16(out, a, column.field);
-        try out.append(a, @backingInt(column.kind) | @as(u8, if (column.kind == .multi_dense) 128 else 0));
+        const flags: u8 = (if (column.kind == .multi_dense) @as(u8, 0x80) else 0) | (if (column.muvera != null) @as(u8, 0x40) else 0);
+        try out.append(a, @backingInt(column.kind) | flags);
         try formats.putU16(out, a, column.dimensions);
         try out.append(a, @backingInt(column.metric));
         try out.append(a, @backingInt(column.quantization));
@@ -668,30 +747,75 @@ pub fn write(out: *std.ArrayList(u8), a: A, docs: u32, columns: []const Column) 
 }
 
 pub const Reader = struct {
-    image: []const u8,
+    source: io_codec.ByteSource,
     docs: u32,
     fields: u16,
+    crc32: u32 = 0,
     pub const Field = struct {
+        pub const FdeHeader = struct {
+            num_repetitions: u8,
+            simhash_projections: u8,
+            projection_dimensions: u16,
+            fde_dimensions: u16,
+            seed: u64,
+        };
         pub const MultiRowRange = struct { first: u32, count: u32 };
         pub const PostingList = struct {
-            bytes: []const u8,
-            blocks: []const u8 = &.{},
+            bytes: io_codec.ByteSource,
+            blocks: io_codec.ByteSource = .fromSlice(&.{}),
             max_pos: f32 = 0,
             count: usize,
             datatype: Datatype,
             params: SparseU8Params = .{ .minimum = 0, .step = 0 },
+
+            pub const DocIterator = struct {
+                list: PostingList,
+                stride: usize,
+                index: usize = 0,
+                buf_base: usize = 0,
+                buf_count: usize = 0,
+                buf: [sparse_block_len * 8]u8 = undefined,
+
+                pub fn next(self: *DocIterator) !?u32 {
+                    if (self.index >= self.list.count) return null;
+                    if (self.list.bytes.sliceOrNull()) |slice| {
+                        const d = formats.getU32(slice, self.index * self.stride);
+                        self.index += 1;
+                        return d;
+                    }
+                    if (self.index < self.buf_base or self.index >= self.buf_base + self.buf_count) {
+                        self.buf_base = self.index;
+                        self.buf_count = @min(sparse_block_len, self.list.count - self.index);
+                        try self.list.bytes.readExact(@as(u64, self.buf_base) * self.stride, self.buf[0 .. self.buf_count * self.stride]);
+                    }
+                    const rel = (self.index - self.buf_base) * self.stride;
+                    self.index += 1;
+                    return formats.getU32(&self.buf, rel);
+                }
+            };
+
             pub fn stride(self: PostingList) usize {
                 return sparsePostingStride(self.datatype);
             }
+            pub fn docIterator(self: PostingList) DocIterator {
+                return .{ .list = self, .stride = self.stride() };
+            }
+            pub fn tryDoc(self: PostingList, index: usize) !u32 {
+                return self.bytes.readU32(@as(u64, index) * self.stride());
+            }
             pub fn doc(self: PostingList, index: usize) u32 {
-                return formats.getU32(self.bytes, index * self.stride());
+                return self.tryDoc(index) catch 0;
             }
             pub fn value(self: PostingList, index: usize) f32 {
-                const at = index * self.stride() + 4;
+                const at = @as(u64, index) * self.stride() + 4;
                 return switch (self.datatype) {
-                    .float32 => @bitCast(formats.getU32(self.bytes, at)),
-                    .float16 => @as(f16, @bitCast(formats.getU16(self.bytes, at))),
-                    .uint8 => sparseU8Decode(self.bytes[at], self.params),
+                    .float32 => @bitCast(self.bytes.readU32(at) catch 0),
+                    .float16 => @as(f16, @bitCast(self.bytes.readU16(at) catch 0)),
+                    .uint8 => blk: {
+                        var b: [1]u8 = undefined;
+                        self.bytes.readExact(at, &b) catch break :blk 0;
+                        break :blk sparseU8Decode(b[0], self.params);
+                    },
                 };
             }
         };
@@ -703,45 +827,94 @@ pub const Reader = struct {
         datatype: Datatype,
         docs: u32,
         shared_rows: bool = false,
-        offsets: []const u8,
-        data: []const u8,
-        extra: []const u8,
+        fde_index: bool = false,
+        offsets: io_codec.ByteSource,
+        data: io_codec.ByteSource,
+        extra: io_codec.ByteSource,
+
+        pub inline fn rowSpan(self: Field, doc: u32) !struct { start: u64, len: u64 } {
+            if (doc >= self.docs) return .{ .start = 0, .len = 0 };
+            if (self.offsets.sliceOrNull()) |offs| {
+                const start = formats.getU64(offs, @as(usize, doc) * 8);
+                const end = formats.getU64(offs, (@as(usize, doc) + 1) * 8);
+                if (end < start or end > self.data.len()) return error.CorruptFile;
+                return .{ .start = start, .len = end - start };
+            }
+            var pair: [16]u8 = undefined;
+            try self.offsets.readExact(@as(u64, doc) * 8, &pair);
+            const start = formats.getU64(&pair, 0);
+            const end = formats.getU64(&pair, 8);
+            if (end < start or end > self.data.len()) return error.CorruptFile;
+            return .{ .start = start, .len = end - start };
+        }
+
+        pub fn rowSource(self: Field, doc: u32) !io_codec.ByteSource {
+            const span = try self.rowSpan(doc);
+            if (span.len == 0) return .fromSlice(&.{});
+            return self.data.subSource(span.start, span.len);
+        }
+
+        pub fn readFixedRow(self: Field, doc: u32, buf: []u8) ![]const u8 {
+            const span = try self.rowSpan(doc);
+            if (span.len == 0) return &.{};
+            if (self.data.sliceOrNull()) |s| {
+                const st: usize = @intCast(span.start);
+                const ln: usize = @intCast(span.len);
+                return s[st .. st + ln];
+            }
+            const ln = std.math.cast(usize, span.len) orelse return error.CorruptFile;
+            if (ln > buf.len) return error.CorruptFile;
+            try self.data.readExact(span.start, buf[0..ln]);
+            return buf[0..ln];
+        }
+
         pub fn row(self: Field, doc: u32) []const u8 {
-            if (doc >= self.docs) return &.{};
-            const start: usize = @intCast(formats.getU64(self.offsets, @as(usize, doc) * 8));
-            const end: usize = @intCast(formats.getU64(self.offsets, (@as(usize, doc) + 1) * 8));
-            return self.data[start..end];
+            std.debug.assert(self.data.sliceOrNull() != null);
+            const span = self.rowSpan(doc) catch return &.{};
+            if (span.len == 0) return &.{};
+            const s = self.data.sliceOrNull().?;
+            return s[@intCast(span.start)..][0..@intCast(span.len)];
         }
         pub fn present(self: Field, doc: u32) bool {
-            return self.row(doc).len != 0;
+            const span = self.rowSpan(doc) catch return false;
+            return span.len != 0;
         }
         pub fn rowCount(self: Field, doc: u32) u32 {
-            const bytes = self.row(doc);
-            return if (bytes.len == 0) 0 else if (self.kind == .dense) 1 else formats.getU32(bytes, 0);
+            const span = self.rowSpan(doc) catch return 0;
+            if (span.len == 0) return 0;
+            if (self.kind == .dense) return 1;
+            return self.data.readU32(span.start) catch 0;
         }
         pub fn multiRowRange(self: Field, doc: u32) ?MultiRowRange {
-            const bytes = self.row(doc);
-            if (bytes.len == 0 or self.kind != .multi_dense) return null;
-            const count = formats.getU32(bytes, 0);
-            if (self.shared_rows) return .{ .first = formats.getU32(bytes, 4), .count = count };
-            const row_docs = self.rowDocs();
-            const total = row_docs.len / 4;
+            if (self.kind != .multi_dense) return null;
+            const span = self.rowSpan(doc) catch return null;
+            if (span.len == 0) return null;
+            if (self.shared_rows) {
+                var hdr: [8]u8 = undefined;
+                self.data.readExact(span.start, &hdr) catch return null;
+                return .{ .first = formats.getU32(&hdr, 4), .count = formats.getU32(&hdr, 0) };
+            }
+            const count = self.data.readU32(span.start) catch return null;
+            const row_docs = self.rowDocsSource();
+            const total: usize = @intCast(row_docs.len() / 4);
             var lo: usize = 0;
             var hi: usize = total;
             while (lo < hi) {
                 const mid = lo + (hi - lo) / 2;
-                if (formats.getU32(row_docs, mid * 4) < doc) lo = mid + 1 else hi = mid;
+                const d = row_docs.readU32(@as(u64, mid) * 4) catch return null;
+                if (d < doc) lo = mid + 1 else hi = mid;
             }
-            if (lo == total or formats.getU32(row_docs, lo * 4) != doc) return null;
+            if (lo == total or (row_docs.readU32(@as(u64, lo) * 4) catch return null) != doc) return null;
             return .{ .first = @intCast(lo), .count = count };
         }
         pub fn component(self: Field, doc: u32, row_index: usize, dimension: usize) f32 {
-            const bytes = self.row(doc);
             if (self.shared_rows) {
+                const range = self.multiRowRange(doc) orelse return 0;
                 const source = self.rows();
-                return source.value(source.field(self.id).?, formats.getU32(bytes, 4) + @as(u32, @intCast(row_index)), dimension);
+                return source.value(source.field(self.id).?, range.first + @as(u32, @intCast(row_index)), dimension);
             }
-            return @bitCast(formats.getU32(bytes, 4 + (row_index * self.dimensions + dimension) * 4));
+            const span = self.rowSpan(doc) catch return 0;
+            return @bitCast(self.data.readU32(span.start + 4 + @as(u64, row_index * self.dimensions + dimension) * 4) catch 0);
         }
         pub fn navigationField(self: Field) vectors.Reader.Field {
             var navigation = self.rows().field(self.id).?;
@@ -750,79 +923,129 @@ pub const Reader = struct {
         }
         pub fn navigationStorage(self: Field) ?vectors.Reader.Navigation {
             if (self.quantization == .none) return null;
-            const offsets: ?[]const u8 = if (self.kind == .dense) self.offsets else null;
-            const raw_data = if (self.kind == .dense) self.data else self.rowQuantized();
+            const offsets: ?io_codec.ByteSource = if (self.kind == .dense) self.offsets else null;
+            const raw_data = if (self.kind == .dense) self.data else self.rowQuantizedSource();
             const stride = if (self.kind == .dense) 0 else navigationRowBytes(self.quantization, self.dimensions);
             return switch (self.quantization) {
                 .none => unreachable,
                 .scalar8 => .{ .scalar8 = .{ .offsets = offsets, .stride = stride, .data = raw_data } },
                 .binary => .{ .binary = .{ .offsets = offsets, .stride = stride, .data = raw_data } },
                 .product8 => blk: {
-                    const book_bytes = product.bookBytes(self.dimensions);
-                    const data = if (self.kind == .dense) raw_data else raw_data[0 .. raw_data.len - book_bytes];
-                    const book = if (self.kind == .dense) self.extra else raw_data[raw_data.len - book_bytes ..];
+                    const book_bytes: u64 = product.bookBytes(self.dimensions);
+                    const data = if (self.kind == .dense) raw_data else (raw_data.subSource(0, raw_data.len() - book_bytes) catch return null);
+                    const book = if (self.kind == .dense) self.extra else (raw_data.subSource(raw_data.len() - book_bytes, book_bytes) catch return null);
                     break :blk .{ .product8 = .{ .offsets = offsets, .stride = stride, .data = data, .book = book } };
                 },
                 .rotated4 => .{ .rotated4 = .{ .offsets = offsets, .stride = stride, .data = raw_data } },
             };
         }
-        pub fn rowQuantized(self: Field) []const u8 {
-            if (self.quantization == .none) return &.{};
-            const count: usize = formats.getU32(self.extra, 0);
-            const start = 4 + count * 4;
-            const len: usize = @intCast(formats.getU64(self.extra, start));
+        pub fn rowQuantizedSource(self: Field) io_codec.ByteSource {
+            if (self.quantization == .none or self.fde_index) return .fromSlice(&.{});
+            const count: u64 = self.extra.readU32(0) catch return .fromSlice(&.{});
+            const start: u64 = 4 + count * 4;
+            const len = self.extra.readU64(start) catch return .fromSlice(&.{});
             const quantized = start + 8 + len;
-            const bytes: usize = @intCast(formats.getU64(self.extra, quantized));
-            return self.extra[quantized + 8 ..][0..bytes];
+            const bytes = self.extra.readU64(quantized) catch return .fromSlice(&.{});
+            return self.extra.subSource(quantized + 8, bytes) catch .fromSlice(&.{});
         }
         pub fn get(self: Field, a: A, doc: u32) !?contract.Input {
-            const bytes = self.row(doc);
-            if (bytes.len == 0) return null;
+            const row_src = try self.rowSource(doc);
+            if (row_src.len() == 0) return null;
             switch (self.kind) {
                 .dense => return error.InvalidVector, // Original dense column owns exact values.
                 .sparse => {
-                    const count = self.rowCount(doc);
+                    const count = try row_src.readU32(0);
                     const indices = try a.alloc(u32, count);
                     errdefer a.free(indices);
                     const values = try a.alloc(f32, count);
-                    for (indices, values, 0..) |*index, *value, i| {
-                        index.* = formats.getU32(bytes, 4 + i * 8);
-                        value.* = @bitCast(formats.getU32(bytes, 8 + i * 8));
+                    errdefer a.free(values);
+                    if (row_src.sliceOrNull()) |bytes| {
+                        for (indices, values, 0..) |*index, *value, i| {
+                            index.* = formats.getU32(bytes, 4 + i * 8);
+                            value.* = @bitCast(formats.getU32(bytes, 8 + i * 8));
+                        }
+                    } else {
+                        var chunk: [256 * 8]u8 = undefined;
+                        var done: usize = 0;
+                        while (done < count) {
+                            const batch: usize = @min(@as(usize, 256), @as(usize, count) - done);
+                            try row_src.readExact(4 + @as(u64, done) * 8, chunk[0 .. batch * 8]);
+                            for (0..batch) |i| {
+                                indices[done + i] = formats.getU32(&chunk, i * 8);
+                                values[done + i] = @bitCast(formats.getU32(&chunk, i * 8 + 4));
+                            }
+                            done += batch;
+                        }
                     }
                     return .{ .sparse = .{ .indices = indices, .values = values } };
                 },
                 .multi_dense => {
-                    const row_count = self.rowCount(doc);
-                    const values = try a.alloc(f32, @as(usize, row_count) * self.dimensions);
-                    for (values, 0..) |*value, i| value.* = self.component(doc, i / self.dimensions, i % self.dimensions);
+                    const row_count = try row_src.readU32(0);
+                    const total = try std.math.mul(usize, row_count, self.dimensions);
+                    const values = try a.alloc(f32, total);
+                    errdefer a.free(values);
+                    if (self.shared_rows) {
+                        const first = try row_src.readU32(4);
+                        const rows_reader = self.rows();
+                        const rf = rows_reader.field(self.id) orelse return error.CorruptFile;
+                        for (0..row_count) |r| {
+                            const dst = values[r * self.dimensions ..][0..self.dimensions];
+                            if ((try rows_reader.readRowFloats(rf, first + @as(u32, @intCast(r)), dst)) == null) return error.CorruptFile;
+                        }
+                    } else {
+                        var chunk: [512 * 4]u8 = undefined;
+                        var done: usize = 0;
+                        while (done < total) {
+                            const batch: usize = @min(@as(usize, 512), total - done);
+                            try row_src.readExact(4 + @as(u64, done) * 4, chunk[0 .. batch * 4]);
+                            for (0..batch) |i| values[done + i] = @bitCast(formats.getU32(&chunk, i * 4));
+                            done += batch;
+                        }
+                    }
                     return .{ .multi_dense = .{ .rows = row_count, .values = values } };
                 },
             }
         }
         pub fn postingList(self: Field, dimension: u32) PostingList {
-            const terms = formats.getU32(self.extra, 0);
+            const terms: usize = self.extra.readU32(0) catch return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
             const entry_bytes = sparseTermEntryBytes(self.datatype);
+            const payload_start: u64 = 4 + @as(u64, terms) * entry_bytes;
+            if (payload_start > self.extra.len()) return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
             var low: usize = 0;
             var high: usize = terms;
-            while (low < high) {
-                const mid = low + (high - low) / 2;
-                if (formats.getU32(self.extra, 4 + mid * entry_bytes) < dimension) low = mid + 1 else high = mid;
+            if (self.extra.sliceOrNull()) |ext| {
+                while (low < high) {
+                    const mid = low + (high - low) / 2;
+                    if (formats.getU32(ext, 4 + mid * entry_bytes) < dimension) low = mid + 1 else high = mid;
+                }
+                if (low == terms or formats.getU32(ext, 4 + low * entry_bytes) != dimension) return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+            } else {
+                while (low < high) {
+                    const mid = low + (high - low) / 2;
+                    const mid_dim = self.extra.readU32(4 + @as(u64, mid) * entry_bytes) catch return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+                    if (mid_dim < dimension) low = mid + 1 else high = mid;
+                }
+                if (low == terms) return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+                const found_dim = self.extra.readU32(4 + @as(u64, low) * entry_bytes) catch return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+                if (found_dim != dimension) return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
             }
-            if (low == terms or formats.getU32(self.extra, 4 + low * entry_bytes) != dimension) return .{ .bytes = &.{}, .count = 0, .datatype = self.datatype };
-            const entry = 4 + low * entry_bytes;
-            const start: usize = @intCast(formats.getU64(self.extra, entry + 4));
-            const count: usize = formats.getU32(self.extra, entry + 12);
-            const max_pos: f32 = @bitCast(formats.getU32(self.extra, entry + 16));
-            const payload = self.extra[4 + @as(usize, terms) * entry_bytes ..];
+            var entry_buf: [28]u8 = undefined;
+            self.extra.readExact(4 + @as(u64, low) * entry_bytes, entry_buf[0..entry_bytes]) catch return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+            const start = formats.getU64(&entry_buf, 4);
+            const count: usize = formats.getU32(&entry_buf, 12);
+            if (count == 0) return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+            const max_pos: f32 = @bitCast(formats.getU32(&entry_buf, 16));
             const params: SparseU8Params = if (self.datatype == .uint8) .{
-                .minimum = @bitCast(formats.getU32(self.extra, entry + 20)),
-                .step = @bitCast(formats.getU32(self.extra, entry + 24)),
+                .minimum = @bitCast(formats.getU32(&entry_buf, 20)),
+                .step = @bitCast(formats.getU32(&entry_buf, 24)),
             } else .{ .minimum = 0, .step = 0 };
-            const posting_len = count * sparsePostingStride(self.datatype);
-            const block_len = sparseBlockBytes(count);
+            const posting_len: u64 = @as(u64, count) * sparsePostingStride(self.datatype);
+            const block_len: u64 = sparseBlockBytes(count);
+            const bytes = self.extra.subSource(payload_start + start, posting_len) catch return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype };
+            const blocks = if (block_len != 0) (self.extra.subSource(payload_start + start + posting_len, block_len) catch return .{ .bytes = .fromSlice(&.{}), .count = 0, .datatype = self.datatype }) else io_codec.ByteSource.fromSlice(&.{});
             return .{
-                .bytes = payload[start .. start + posting_len],
-                .blocks = if (block_len != 0) payload[start + posting_len .. start + posting_len + block_len] else &.{},
+                .bytes = bytes,
+                .blocks = blocks,
                 .max_pos = max_pos,
                 .count = count,
                 .datatype = self.datatype,
@@ -830,43 +1053,108 @@ pub const Reader = struct {
             };
         }
         pub fn rows(self: Field) vectors.Reader {
-            const count: usize = formats.getU32(self.extra, 0);
-            const start = 4 + count * 4;
-            const len: usize = @intCast(formats.getU64(self.extra, start));
+            const count = self.extra.readU32(0) catch 0;
+            const start: u64 = 4 + @as(u64, count) * 4;
+            const len = self.extra.readU64(start) catch 0;
             // Open-time validation checked every row; avoid repeated O(rows) init.
-            return .{ .image = self.extra[start + 8 ..][0..len], .num_docs = @intCast(count), .num_fields = 1 };
+            const sub = self.extra.subSource(start + 8, len) catch io_codec.ByteSource.fromSlice(&.{});
+            return .{ .source = sub, .num_docs = count, .num_fields = 1 };
         }
-        pub fn rowDocs(self: Field) []const u8 {
-            return self.extra[4 .. 4 + @as(usize, formats.getU32(self.extra, 0)) * 4];
+        pub fn rowDocsSource(self: Field) io_codec.ByteSource {
+            const count: u64 = self.extra.readU32(0) catch 0;
+            return self.extra.subSource(4, count * 4) catch .fromSlice(&.{});
         }
-        pub fn graphImage(self: Field) []const u8 {
-            const count: usize = formats.getU32(self.extra, 0);
-            const start = 4 + count * 4;
-            const len: usize = @intCast(formats.getU64(self.extra, start));
-            var graph_start = start + 8 + len;
-            if (self.quantization != .none) graph_start += 8 + @as(usize, @intCast(formats.getU64(self.extra, graph_start)));
-            const graph_len: usize = @intCast(formats.getU64(self.extra, graph_start));
-            return self.extra[graph_start + 8 ..][0..graph_len];
+        fn afterRowsOffset(self: Field) !u64 {
+            const count: u64 = try self.extra.readU32(0);
+            const start: u64 = 4 + count * 4;
+            if (start + 8 > self.extra.len()) return error.CorruptFile;
+            const len = try self.extra.readU64(start);
+            if (len > self.extra.len() - start - 8) return error.CorruptFile;
+            return start + 8 + len;
+        }
+        pub fn fdeHeader(self: Field) !FdeHeader {
+            if (!self.fde_index) return error.CorruptFile;
+            const off = try self.afterRowsOffset();
+            var hdr: [16]u8 = undefined;
+            try self.extra.readExact(off, &hdr);
+            if (formats.getU16(&hdr, 6) != 0) return error.CorruptFile;
+            return .{
+                .num_repetitions = hdr[0],
+                .simhash_projections = hdr[1],
+                .projection_dimensions = formats.getU16(&hdr, 2),
+                .fde_dimensions = formats.getU16(&hdr, 4),
+                .seed = formats.getU64(&hdr, 8),
+            };
+        }
+        pub fn fdeVectors(self: Field) !vectors.Reader {
+            if (!self.fde_index) return error.CorruptFile;
+            const off = (try self.afterRowsOffset()) + 16;
+            const vlen = try self.extra.readU64(off);
+            return .{ .source = try self.extra.subSource(off + 8, vlen), .num_docs = self.docs, .num_fields = 1 };
+        }
+        pub fn fdeQuantizedReader(self: Field) !?Reader {
+            if (!self.fde_index or self.quantization == .none) return null;
+            const off = (try self.afterRowsOffset()) + 16;
+            const vlen = try self.extra.readU64(off);
+            const qoff = off + 8 + vlen;
+            const qlen = try self.extra.readU64(qoff);
+            if (qlen == 0) return error.CorruptFile;
+            return .{ .source = try self.extra.subSource(qoff + 8, qlen), .docs = self.docs, .fields = 1 };
+        }
+        pub fn graphSource(self: Field) io_codec.ByteSource {
+            const after_rows = self.afterRowsOffset() catch return .fromSlice(&.{});
+            if (self.fde_index) {
+                const voff = after_rows + 16;
+                const vlen = self.extra.readU64(voff) catch return .fromSlice(&.{});
+                const qoff = voff + 8 + vlen;
+                const qlen = self.extra.readU64(qoff) catch return .fromSlice(&.{});
+                const goff = qoff + 8 + qlen;
+                const glen = self.extra.readU64(goff) catch return .fromSlice(&.{});
+                return self.extra.subSource(goff + 8, glen) catch io_codec.ByteSource.fromSlice(&.{});
+            }
+            var graph_start: u64 = after_rows;
+            if (self.quantization != .none) {
+                const qlen = self.extra.readU64(graph_start) catch return .fromSlice(&.{});
+                graph_start += 8 + qlen;
+            }
+            const graph_len = self.extra.readU64(graph_start) catch return .fromSlice(&.{});
+            return self.extra.subSource(graph_start + 8, graph_len) catch io_codec.ByteSource.fromSlice(&.{});
         }
         pub fn scoreControlled(self: Field, doc: u32, query: contract.Input, execution: ?*contract.Execution) !f32 {
-            const bytes = self.row(doc);
-            if (bytes.len == 0) return error.InvalidVector;
+            const row_src = try self.rowSource(doc);
+            if (row_src.len() == 0) return error.InvalidVector;
             switch (query) {
                 .sparse => |q| {
                     if (execution) |control| try control.evaluate();
                     var left: usize = 0;
                     var right: usize = 0;
                     var sum: f64 = 0;
-                    const count = self.rowCount(doc);
+                    const count: usize = try row_src.readU32(0);
+                    var chunk: [256 * 8]u8 = undefined;
+                    var chunk_base: usize = 0;
+                    var chunk_len: usize = 0;
                     while (left < q.indices.len and right < count) {
                         try execution_mod.charge(1);
-                        const index = formats.getU32(bytes, 4 + right * 8);
+                        var index: u32 = 0;
+                        var raw_value: f32 = 0;
+                        if (row_src.sliceOrNull()) |bytes| {
+                            index = formats.getU32(bytes, 4 + right * 8);
+                            raw_value = @bitCast(formats.getU32(bytes, 8 + right * 8));
+                        } else {
+                            if (right < chunk_base or right >= chunk_base + chunk_len) {
+                                chunk_base = right;
+                                chunk_len = @min(@as(usize, 256), count - right);
+                                try row_src.readExact(4 + @as(u64, chunk_base) * 8, chunk[0 .. chunk_len * 8]);
+                            }
+                            const rel = (right - chunk_base) * 8;
+                            index = formats.getU32(&chunk, rel);
+                            raw_value = @bitCast(formats.getU32(&chunk, rel + 4));
+                        }
                         if (q.indices[left] < index) {
                             left += 1;
                         } else if (q.indices[left] > index) {
                             right += 1;
                         } else {
-                            const raw_value: f32 = @bitCast(formats.getU32(bytes, 8 + right * 8));
                             const value: f32 = switch (self.datatype) {
                                 .float32 => raw_value,
                                 .float16 => vectors.storedValue(.float16, raw_value) catch return error.CorruptFile,
@@ -884,18 +1172,20 @@ pub const Reader = struct {
                 },
                 .multi_dense => |q| return switch (self.metric) {
                     inline else => |metric| if (self.shared_rows)
-                        self.scoreMulti(metric, true, self.rows(), doc, q, execution)
+                        self.scoreMulti(metric, true, self.rows(), row_src, q, execution)
                     else
-                        self.scoreMulti(metric, false, {}, doc, q, execution),
+                        self.scoreMulti(metric, false, {}, row_src, q, execution),
                 },
                 .dense => return error.InvalidVector,
             }
         }
-        fn scoreMulti(self: Field, comptime metric: vectors.Metric, comptime shared: bool, original: if (shared) vectors.Reader else void, doc: u32, query: contract.MultiDense, execution: ?*contract.Execution) !f32 {
+        fn scoreMulti(self: Field, comptime metric: vectors.Metric, comptime shared: bool, original: if (shared) vectors.Reader else void, row_src: io_codec.ByteSource, query: contract.MultiDense, execution: ?*contract.Execution) !f32 {
             if (self.dimensions == 0 or query.rows == 0 or query.values.len != @as(usize, query.rows) * self.dimensions) return error.InvalidVector;
             const original_field: vectors.Reader.Field = if (shared) original.field(self.id).? else undefined;
-            const data = self.row(doc);
-            const first: u32 = if (shared) formats.getU32(data, 4) else 0;
+            const doc_rows: usize = try row_src.readU32(0);
+            const first: u32 = if (shared) try row_src.readU32(4) else 0;
+            var doc_row_vals: [4096]f32 = undefined;
+            var unshared_raw: [4096 * 4]u8 = undefined;
             var sum: f64 = 0;
             for (0..query.rows) |qr| {
                 const values = query.values[qr * self.dimensions ..][0..self.dimensions];
@@ -908,18 +1198,23 @@ pub const Reader = struct {
                     if (query_norm == 0) return error.InvalidVector;
                 }
                 var best: f64 = -std.math.inf(f64);
-                for (0..self.rowCount(doc)) |dr| {
+                for (0..doc_rows) |dr| {
                     if (execution) |control| try control.evaluate();
                     try execution_mod.charge(self.dimensions);
+                    const doc_slice: []const f32 = if (shared)
+                        (try original.readRowFloats(original_field, first + @as(u32, @intCast(dr)), doc_row_vals[0..self.dimensions])) orelse return error.CorruptFile
+                    else blk_u: {
+                        const rbytes = @as(usize, self.dimensions) * 4;
+                        try row_src.readExact(4 + @as(u64, dr) * rbytes, unshared_raw[0..rbytes]);
+                        for (0..self.dimensions) |d| doc_row_vals[d] = @bitCast(formats.getU32(&unshared_raw, d * 4));
+                        break :blk_u doc_row_vals[0..self.dimensions];
+                    };
                     var dot: f64 = 0;
                     var document_norm: f64 = 0;
                     var distance: f64 = 0;
                     var absolute_distance: f64 = 0;
-                    for (values, 0..) |query_value, dim| {
-                        const value: f64 = if (shared)
-                            original.value(original_field, first + @as(u32, @intCast(dr)), dim)
-                        else
-                            @as(f32, @bitCast(formats.getU32(data, 4 + (dr * self.dimensions + dim) * 4)));
+                    for (values, doc_slice) |query_value, dval| {
+                        const value: f64 = dval;
                         const q: f64 = try vectors.storedValue(self.datatype, query_value);
                         if (metric == .dot or metric == .cosine) dot += q * value;
                         if (metric == .cosine) document_norm += value * value;
@@ -942,28 +1237,49 @@ pub const Reader = struct {
         }
     };
     pub fn init(image: []const u8) !Reader {
-        _ = try formats.verifyHeader(image, magic);
-        if (image.len < 16) return error.CorruptFile;
-        const end = image.len - 4;
-        if (std.hash.crc.@"CRC-32/ISO-HDLC".hash(image[0..end]) != formats.getU32(image, end)) return error.CorruptFile;
-        const self = Reader{ .image = image, .docs = formats.getU32(image, 6), .fields = formats.getU16(image, 10) };
-        var offset: usize = 12;
+        return initSource(.fromSlice(image));
+    }
+    pub fn integrityReceipt(self: Reader) ?checksum_mod.Receipt {
+        if (self.source.len() < 16) return null;
+        return .{ .size = self.source.len(), .crc32 = self.crc32 };
+    }
+    pub fn initSource(source: io_codec.ByteSource) !Reader {
+        const total = source.len();
+        if (total < 16) return error.CorruptFile;
+        var hdr: [12]u8 = undefined;
+        try source.readExact(0, &hdr);
+        _ = try formats.verifyHeader(hdr[0..6], magic);
+        const end = total - 4;
+        const body_crc = try source.crc32Range(0, end);
+        var foot: [4]u8 = undefined;
+        try source.readExact(end, &foot);
+        if (body_crc != formats.getU32(&foot, 0)) return error.CorruptFile;
+        const self = Reader{
+            .source = source,
+            .docs = formats.getU32(&hdr, 6),
+            .fields = formats.getU16(&hdr, 10),
+            .crc32 = checksum_mod.Crc32.extend(body_crc, &foot),
+        };
+        var offset: u64 = 12;
         var previous: ?u16 = null;
         for (0..self.fields) |_| {
             if (end - offset < header_len) return error.CorruptFile;
-            const fid = formats.getU16(image, offset);
+            var fhdr: [header_len]u8 = undefined;
+            try source.readExact(offset, &fhdr);
+            const fid = formats.getU16(&fhdr, 0);
             if (previous != null and previous.? >= fid) return error.CorruptFile;
             previous = fid;
-            if ((image[offset + 2] & 127) > @backingInt(Kind.multi_dense) or image[offset + 5] > @backingInt(vectors.Metric.manhattan) or image[offset + 6] > @backingInt(Quantization.rotated4) or image[offset + 7] > @backingInt(Datatype.uint8)) return error.CorruptFile;
-            const len = formats.getU64(image, offset + 8);
+            if ((fhdr[2] & 0x3f) > @backingInt(Kind.multi_dense) or fhdr[5] > @backingInt(vectors.Metric.manhattan) or fhdr[6] > @backingInt(Quantization.rotated4) or fhdr[7] > @backingInt(Datatype.uint8)) return error.CorruptFile;
+            const len = formats.getU64(&fhdr, 8);
             if (len > end - offset - header_len) return error.CorruptFile;
-            const body = image[offset + header_len ..][0..@intCast(len)];
-            const offset_bytes = (@as(usize, self.docs) + 1) * 8;
-            if (body.len < offset_bytes) return error.CorruptFile;
-            const data_len = formats.getU64(body, @as(usize, self.docs) * 8);
-            if (data_len > body.len - offset_bytes or formats.getU64(body, 0) != 0) return error.CorruptFile;
-            const column = self.decodeField(offset);
+            const body = try source.subSource(offset + header_len, len);
+            const offset_bytes = (@as(u64, self.docs) + 1) * 8;
+            if (body.len() < offset_bytes) return error.CorruptFile;
+            const data_len = try body.readU64(@as(u64, self.docs) * 8);
+            if (data_len > body.len() - offset_bytes or (try body.readU64(0)) != 0) return error.CorruptFile;
+            const column = try self.decodeField(offset);
             if (column.shared_rows and column.kind != .multi_dense) return error.CorruptFile;
+            if (column.fde_index and (!column.shared_rows or column.kind != .multi_dense or (column.metric != .dot and column.metric != .cosine))) return error.CorruptFile;
             if (!column.shared_rows and column.kind == .multi_dense and column.datatype != .float32) return error.CorruptFile;
             if (column.kind == .sparse) {
                 if (column.dimensions != 0 or column.metric != .dot or column.quantization != .none) return error.CorruptFile;
@@ -971,68 +1287,126 @@ pub const Reader = struct {
             if (column.quantization == .rotated4 and column.metric == .manhattan) return error.CorruptFile;
             var prior: u64 = 0;
             var total_values: u64 = 0;
-            for (0..self.docs) |doc| {
-                try execution_mod.charge(1);
-                const next = formats.getU64(body, (doc + 1) * 8);
-                if (next < prior or next > data_len) return error.CorruptFile;
-                const row = column.data[@intCast(prior)..@intCast(next)];
-                prior = next;
-                if (row.len == 0) continue;
-                switch (column.kind) {
-                    .dense => {
-                        if (column.quantization == .none or row.len != navigationRowBytes(column.quantization, column.dimensions)) return error.CorruptFile;
-                        try validateQuantizedRow(column.quantization, column.dimensions, column.metric, row);
-                    },
-                    .sparse => {
-                        if (row.len < 4) return error.CorruptFile;
-                        const count = formats.getU32(row, 0);
-                        if (row.len != 4 + @as(usize, count) * 8) return error.CorruptFile;
-                        for (0..count) |i| {
-                            const index = formats.getU32(row, 4 + i * 8);
-                            const value: f32 = @bitCast(formats.getU32(row, 8 + i * 8));
-                            if (!std.math.isFinite(value) or (i > 0 and formats.getU32(row, 4 + (i - 1) * 8) >= index)) return error.CorruptFile;
-                        }
-                        total_values += count;
-                    },
-                    .multi_dense => {
-                        if (row.len < 4) return error.CorruptFile;
-                        const count = formats.getU32(row, 0);
-                        if (count == 0 or row.len != (if (column.shared_rows) @as(usize, 8) else 4 + @as(usize, count) * column.dimensions * 4)) return error.CorruptFile;
-                        if (column.shared_rows) {
-                            total_values += count;
-                            continue;
-                        }
-                        for (0..count) |r| {
-                            var norm: f64 = 0;
-                            for (0..column.dimensions) |dim| {
-                                const v: f32 = @bitCast(formats.getU32(row, 4 + (r * column.dimensions + dim) * 4));
-                                if (!std.math.isFinite(v)) return error.CorruptFile;
-                                norm += @as(f64, v) * v;
+            var off_buf: [257 * 8]u8 = undefined;
+            var fixed_buf: [4128]u8 = undefined;
+            var doc: usize = 0;
+            while (doc < self.docs) {
+                const batch: usize = @min(@as(usize, 256), @as(usize, self.docs) - doc);
+                try column.offsets.readExact(@as(u64, doc) * 8, off_buf[0 .. (batch + 1) * 8]);
+                for (0..batch) |bi| {
+                    try execution_mod.charge(1);
+                    const next = formats.getU64(&off_buf, (bi + 1) * 8);
+                    if (next < prior or next > data_len) return error.CorruptFile;
+                    const row_len = next - prior;
+                    const row_start = prior;
+                    prior = next;
+                    if (row_len == 0) continue;
+                    switch (column.kind) {
+                        .dense => {
+                            const expected_len = navigationRowBytes(column.quantization, column.dimensions);
+                            if (column.quantization == .none or row_len != expected_len or expected_len > fixed_buf.len) return error.CorruptFile;
+                            const row: []const u8 = if (column.data.sliceOrNull()) |s| s[@intCast(row_start)..][0..expected_len] else blk_d: {
+                                try column.data.readExact(row_start, fixed_buf[0..expected_len]);
+                                break :blk_d fixed_buf[0..expected_len];
+                            };
+                            try validateQuantizedRow(column.quantization, column.dimensions, column.metric, row);
+                        },
+                        .sparse => {
+                            if (row_len < 4) return error.CorruptFile;
+                            const count = try column.data.readU32(row_start);
+                            if (row_len != 4 + @as(u64, count) * 8) return error.CorruptFile;
+                            if (column.data.sliceOrNull()) |s| {
+                                const row = s[@intCast(row_start)..][0..@intCast(row_len)];
+                                for (0..count) |i| {
+                                    const index = formats.getU32(row, 4 + i * 8);
+                                    const value: f32 = @bitCast(formats.getU32(row, 8 + i * 8));
+                                    if (!std.math.isFinite(value) or (i > 0 and formats.getU32(row, 4 + (i - 1) * 8) >= index)) return error.CorruptFile;
+                                }
+                            } else {
+                                var sp_buf: [256 * 8]u8 = undefined;
+                                var prev_idx: ?u32 = null;
+                                var done: usize = 0;
+                                while (done < count) {
+                                    const sbatch: usize = @min(@as(usize, 256), @as(usize, count) - done);
+                                    try column.data.readExact(row_start + 4 + @as(u64, done) * 8, sp_buf[0 .. sbatch * 8]);
+                                    for (0..sbatch) |i| {
+                                        const index = formats.getU32(&sp_buf, i * 8);
+                                        const value: f32 = @bitCast(formats.getU32(&sp_buf, i * 8 + 4));
+                                        if (!std.math.isFinite(value) or (prev_idx != null and prev_idx.? >= index)) return error.CorruptFile;
+                                        prev_idx = index;
+                                    }
+                                    done += sbatch;
+                                }
                             }
-                            if (column.metric == .cosine and norm == 0) return error.CorruptFile;
-                        }
-                        total_values += count;
-                    },
+                            total_values += count;
+                        },
+                        .multi_dense => {
+                            if (row_len < 4) return error.CorruptFile;
+                            const count = try column.data.readU32(row_start);
+                            const expected_len: u64 = if (column.shared_rows) 8 else 4 + @as(u64, count) * column.dimensions * 4;
+                            if (count == 0 or row_len != expected_len) return error.CorruptFile;
+                            if (column.shared_rows) {
+                                total_values += count;
+                                continue;
+                            }
+                            const rbytes = @as(usize, column.dimensions) * 4;
+                            var mr_buf: [4096 * 4]u8 = undefined;
+                            for (0..count) |r| {
+                                const rslice: []const u8 = if (column.data.sliceOrNull()) |s|
+                                    s[@intCast(row_start + 4 + @as(u64, r) * rbytes)..][0..rbytes]
+                                else blk_m: {
+                                    try column.data.readExact(row_start + 4 + @as(u64, r) * rbytes, mr_buf[0..rbytes]);
+                                    break :blk_m mr_buf[0..rbytes];
+                                };
+                                var norm: f64 = 0;
+                                for (0..column.dimensions) |dim| {
+                                    const v: f32 = @bitCast(formats.getU32(rslice, dim * 4));
+                                    if (!std.math.isFinite(v)) return error.CorruptFile;
+                                    norm += @as(f64, v) * v;
+                                }
+                                if (column.metric == .cosine and norm == 0) return error.CorruptFile;
+                            }
+                            total_values += count;
+                        },
+                    }
                 }
+                doc += batch;
             }
             try fieldValidateExtra(column, total_values);
-            offset += header_len + @as(usize, @intCast(len));
+            offset += header_len + len;
         }
         if (offset != end) return error.CorruptFile;
         return self;
     }
-    fn decodeField(self: Reader, offset: usize) Field {
-        const length: usize = @intCast(formats.getU64(self.image, offset + 8));
-        const body = self.image[offset + header_len ..][0..length];
-        const offset_bytes = (@as(usize, self.docs) + 1) * 8;
-        const data_len: usize = @intCast(formats.getU64(body, @as(usize, self.docs) * 8));
-        return .{ .id = formats.getU16(self.image, offset), .kind = @fromBackingInt(@intCast(self.image[offset + 2] & 127)), .dimensions = formats.getU16(self.image, offset + 3), .metric = @fromBackingInt(@intCast(self.image[offset + 5])), .quantization = @fromBackingInt(@intCast(self.image[offset + 6])), .datatype = @fromBackingInt(@intCast(self.image[offset + 7])), .docs = self.docs, .shared_rows = self.image[offset + 2] & 128 != 0, .offsets = body[0..offset_bytes], .data = body[offset_bytes..][0..data_len], .extra = body[offset_bytes + data_len ..] };
+    fn decodeField(self: Reader, offset: u64) !Field {
+        var fhdr: [header_len]u8 = undefined;
+        try self.source.readExact(offset, &fhdr);
+        const length = formats.getU64(&fhdr, 8);
+        const body = try self.source.subSource(offset + header_len, length);
+        const offset_bytes = (@as(u64, self.docs) + 1) * 8;
+        const data_len = try body.readU64(@as(u64, self.docs) * 8);
+        return .{
+            .id = formats.getU16(&fhdr, 0),
+            .kind = @fromBackingInt(@intCast(fhdr[2] & 0x3f)),
+            .dimensions = formats.getU16(&fhdr, 3),
+            .metric = @fromBackingInt(@intCast(fhdr[5])),
+            .quantization = @fromBackingInt(@intCast(fhdr[6])),
+            .datatype = @fromBackingInt(@intCast(fhdr[7])),
+            .docs = self.docs,
+            .shared_rows = fhdr[2] & 0x80 != 0,
+            .fde_index = fhdr[2] & 0x40 != 0,
+            .offsets = try body.subSource(0, offset_bytes),
+            .data = try body.subSource(offset_bytes, data_len),
+            .extra = try body.subSource(offset_bytes + data_len, length - offset_bytes - data_len),
+        };
     }
     pub fn field(self: Reader, fid: u16) ?Field {
-        var offset: usize = 12;
+        var offset: u64 = 12;
         for (0..self.fields) |_| {
-            if (formats.getU16(self.image, offset) == fid) return self.decodeField(offset);
-            offset += header_len + @as(usize, @intCast(formats.getU64(self.image, offset + 8)));
+            var fhdr: [header_len]u8 = undefined;
+            self.source.readExact(offset, &fhdr) catch return null;
+            if (formats.getU16(&fhdr, 0) == fid) return self.decodeField(offset) catch null;
+            offset += header_len + formats.getU64(&fhdr, 8);
         }
         return null;
     }
@@ -1042,86 +1416,115 @@ fn finiteScore(value: f64) !f32 {
     if (!std.math.isFinite(score)) return error.InvalidScore;
     return score;
 }
-fn fieldValidateExtra(field: Reader.Field, total: u64) !void {
+fn fieldValidateExtra(field: Reader.Field, total: u64) anyerror!void {
     switch (field.kind) {
-        .dense => if (field.quantization == .product8) try product.validateBook(field.extra, field.dimensions) else if (field.extra.len != 0) return error.CorruptFile,
+        .dense => if (field.quantization == .product8) try product.validateBookSource(field.extra, field.dimensions) else if (field.extra.len() != 0) return error.CorruptFile,
         .sparse => {
-            if (field.extra.len < 4) return error.CorruptFile;
-            const terms: usize = formats.getU32(field.extra, 0);
+            if (field.extra.len() < 4) return error.CorruptFile;
+            const terms: usize = try field.extra.readU32(0);
             const entry_bytes = sparseTermEntryBytes(field.datatype);
             const stride = sparsePostingStride(field.datatype);
-            const payload_start = 4 + terms * entry_bytes;
-            if (payload_start > field.extra.len) return error.CorruptFile;
+            const payload_start: u64 = 4 + @as(u64, terms) * entry_bytes;
+            if (payload_start > field.extra.len()) return error.CorruptFile;
             var count: u64 = 0;
             var payload_bytes: u64 = 0;
+            var prev_dim: ?u32 = null;
+            var entry_buf: [28]u8 = undefined;
+            var post_buf: [sparse_block_len * 8]u8 = undefined;
             for (0..terms) |i| {
-                const entry = 4 + i * entry_bytes;
-                const dimension = formats.getU32(field.extra, entry);
-                const start = formats.getU64(field.extra, entry + 4);
-                const n = formats.getU32(field.extra, entry + 12);
-                const max_pos: f32 = @bitCast(formats.getU32(field.extra, entry + 16));
-                if (n == 0 or start != payload_bytes or !std.math.isFinite(max_pos) or max_pos < 0 or (i > 0 and formats.getU32(field.extra, entry - entry_bytes) >= dimension)) return error.CorruptFile;
+                const entry_off: u64 = 4 + @as(u64, i) * entry_bytes;
+                try field.extra.readExact(entry_off, entry_buf[0..entry_bytes]);
+                const dimension = formats.getU32(&entry_buf, 0);
+                const start = formats.getU64(&entry_buf, 4);
+                const n = formats.getU32(&entry_buf, 12);
+                const max_pos: f32 = @bitCast(formats.getU32(&entry_buf, 16));
+                if (n == 0 or start != payload_bytes or !std.math.isFinite(max_pos) or max_pos < 0 or (prev_dim != null and prev_dim.? >= dimension)) return error.CorruptFile;
+                prev_dim = dimension;
                 count += n;
-                const term_payload = sparseTermPayloadBytes(field.datatype, n);
+                const term_payload: u64 = sparseTermPayloadBytes(field.datatype, n);
                 payload_bytes += term_payload;
-                if (payload_bytes > field.extra.len - payload_start) return error.CorruptFile;
+                if (payload_bytes > field.extra.len() - payload_start) return error.CorruptFile;
                 const params: SparseU8Params = if (field.datatype == .uint8) .{
-                    .minimum = @bitCast(formats.getU32(field.extra, entry + 20)),
-                    .step = @bitCast(formats.getU32(field.extra, entry + 24)),
+                    .minimum = @bitCast(formats.getU32(&entry_buf, 20)),
+                    .step = @bitCast(formats.getU32(&entry_buf, 24)),
                 } else .{ .minimum = 0, .step = 0 };
                 if (field.datatype == .uint8 and (!std.math.isFinite(params.minimum) or !std.math.isFinite(params.step) or params.step < 0)) return error.CorruptFile;
                 var previous: ?u32 = null;
                 var actual_minimum: f32 = 0;
                 var actual_maximum: f32 = 0;
                 var actual_max_pos: f32 = 0;
-                const blocks_base = payload_start + @as(usize, @intCast(start)) + @as(usize, n) * stride;
+                const postings_base: u64 = payload_start + start;
+                const blocks_base: u64 = postings_base + @as(u64, n) * stride;
                 const has_blocks = n > sparse_block_len;
                 var block_max_pos: f32 = 0;
-                for (0..n) |j| {
-                    const p = payload_start + @as(usize, @intCast(start)) + j * stride;
-                    const doc = formats.getU32(field.extra, p);
-                    const value: f32 = switch (field.datatype) {
-                        .float32 => @bitCast(formats.getU32(field.extra, p + 4)),
-                        .float16 => @as(f16, @bitCast(formats.getU16(field.extra, p + 4))),
-                        .uint8 => sparseU8Decode(field.extra[p + 4], params),
-                    };
-                    if (doc >= field.docs or !field.present(doc) or !std.math.isFinite(value) or (previous != null and previous.? >= doc)) return error.CorruptFile;
-                    previous = doc;
-                    if (value > actual_max_pos) actual_max_pos = value;
-                    if (value > block_max_pos) block_max_pos = value;
-                    const row = field.row(doc);
-                    var lo: usize = 0;
-                    var hi: usize = formats.getU32(row, 0);
-                    while (lo < hi) {
-                        const mid = lo + (hi - lo) / 2;
-                        if (formats.getU32(row, 4 + mid * 8) < dimension) lo = mid + 1 else hi = mid;
-                    }
-                    if (lo == formats.getU32(row, 0) or formats.getU32(row, 4 + lo * 8) != dimension) return error.CorruptFile;
-                    const original: f32 = @bitCast(formats.getU32(row, 8 + lo * 8));
-                    switch (field.datatype) {
-                        .float32 => if (formats.getU32(field.extra, p + 4) != @as(u32, @bitCast(original))) return error.CorruptFile,
-                        .float16 => {
-                            const stored = vectors.storedValue(.float16, original) catch return error.CorruptFile;
-                            if (formats.getU16(field.extra, p + 4) != @as(u16, @bitCast(@as(f16, @floatCast(stored))))) return error.CorruptFile;
-                        },
-                        .uint8 => {
-                            if (j == 0) {
-                                actual_minimum = original;
-                                actual_maximum = original;
-                            } else {
-                                actual_minimum = @min(actual_minimum, original);
-                                actual_maximum = @max(actual_maximum, original);
+                var j_base: usize = 0;
+                while (j_base < n) {
+                    const pbatch: usize = @min(sparse_block_len, @as(usize, n) - j_base);
+                    try field.extra.readExact(postings_base + @as(u64, j_base) * stride, post_buf[0 .. pbatch * stride]);
+                    for (0..pbatch) |pj| {
+                        const j = j_base + pj;
+                        const p = pj * stride;
+                        const doc = formats.getU32(&post_buf, p);
+                        const value: f32 = switch (field.datatype) {
+                            .float32 => @bitCast(formats.getU32(&post_buf, p + 4)),
+                            .float16 => @as(f16, @bitCast(formats.getU16(&post_buf, p + 4))),
+                            .uint8 => sparseU8Decode(post_buf[p + 4], params),
+                        };
+                        if (doc >= field.docs or !field.present(doc) or !std.math.isFinite(value) or (previous != null and previous.? >= doc)) return error.CorruptFile;
+                        previous = doc;
+                        if (value > actual_max_pos) actual_max_pos = value;
+                        if (value > block_max_pos) block_max_pos = value;
+                        const row_src = try field.rowSource(doc);
+                        const row_terms: usize = try row_src.readU32(0);
+                        var lo: usize = 0;
+                        var hi: usize = row_terms;
+                        var original: f32 = 0;
+                        if (row_src.sliceOrNull()) |row_bytes| {
+                            while (lo < hi) {
+                                const mid = lo + (hi - lo) / 2;
+                                if (formats.getU32(row_bytes, 4 + mid * 8) < dimension) lo = mid + 1 else hi = mid;
                             }
-                            if (field.extra[p + 4] != sparseU8Encode(original, params)) return error.CorruptFile;
-                        },
+                            if (lo == row_terms or formats.getU32(row_bytes, 4 + lo * 8) != dimension) return error.CorruptFile;
+                            original = @bitCast(formats.getU32(row_bytes, 8 + lo * 8));
+                        } else {
+                            while (lo < hi) {
+                                const mid = lo + (hi - lo) / 2;
+                                if ((try row_src.readU32(4 + @as(u64, mid) * 8)) < dimension) lo = mid + 1 else hi = mid;
+                            }
+                            if (lo == row_terms) return error.CorruptFile;
+                            var kv: [8]u8 = undefined;
+                            try row_src.readExact(4 + @as(u64, lo) * 8, &kv);
+                            if (formats.getU32(&kv, 0) != dimension) return error.CorruptFile;
+                            original = @bitCast(formats.getU32(&kv, 4));
+                        }
+                        switch (field.datatype) {
+                            .float32 => if (formats.getU32(&post_buf, p + 4) != @as(u32, @bitCast(original))) return error.CorruptFile,
+                            .float16 => {
+                                const stored = vectors.storedValue(.float16, original) catch return error.CorruptFile;
+                                if (formats.getU16(&post_buf, p + 4) != @as(u16, @bitCast(@as(f16, @floatCast(stored))))) return error.CorruptFile;
+                            },
+                            .uint8 => {
+                                if (j == 0) {
+                                    actual_minimum = original;
+                                    actual_maximum = original;
+                                } else {
+                                    actual_minimum = @min(actual_minimum, original);
+                                    actual_maximum = @max(actual_maximum, original);
+                                }
+                                if (post_buf[p + 4] != sparseU8Encode(original, params)) return error.CorruptFile;
+                            },
+                        }
+                        if (has_blocks and ((j + 1) % sparse_block_len == 0 or j + 1 == n)) {
+                            const bi = j / sparse_block_len;
+                            var b_entry: [8]u8 = undefined;
+                            try field.extra.readExact(blocks_base + @as(u64, bi) * 8, &b_entry);
+                            const b_doc = formats.getU32(&b_entry, 0);
+                            const b_max: f32 = @bitCast(formats.getU32(&b_entry, 4));
+                            if (b_doc != doc or @as(u32, @bitCast(b_max)) != @as(u32, @bitCast(block_max_pos))) return error.CorruptFile;
+                            block_max_pos = 0;
+                        }
                     }
-                    if (has_blocks and ((j + 1) % sparse_block_len == 0 or j + 1 == n)) {
-                        const bi = j / sparse_block_len;
-                        const b_doc = formats.getU32(field.extra, blocks_base + bi * 8);
-                        const b_max: f32 = @bitCast(formats.getU32(field.extra, blocks_base + bi * 8 + 4));
-                        if (b_doc != doc or @as(u32, @bitCast(b_max)) != @as(u32, @bitCast(block_max_pos))) return error.CorruptFile;
-                        block_max_pos = 0;
-                    }
+                    j_base += pbatch;
                 }
                 if (@as(u32, @bitCast(max_pos)) != @as(u32, @bitCast(actual_max_pos))) return error.CorruptFile;
                 if (field.datatype == .uint8) {
@@ -1129,52 +1532,107 @@ fn fieldValidateExtra(field: Reader.Field, total: u64) !void {
                     if (!std.math.isFinite(expected_step) or @as(u32, @bitCast(params.minimum)) != @as(u32, @bitCast(actual_minimum)) or @as(u32, @bitCast(params.step)) != @as(u32, @bitCast(expected_step))) return error.CorruptFile;
                 }
             }
-            if (count != total or payload_start + payload_bytes != field.extra.len) return error.CorruptFile;
+            if (count != total or payload_start + payload_bytes != field.extra.len()) return error.CorruptFile;
         },
         .multi_dense => {
-            if (field.extra.len < 20) return error.CorruptFile;
-            const count: usize = formats.getU32(field.extra, 0);
-            if (count != total or 4 + count * 4 + 8 > field.extra.len) return error.CorruptFile;
+            if (field.extra.len() < 20) return error.CorruptFile;
+            const count: usize = try field.extra.readU32(0);
+            if (count != total or 4 + @as(u64, count) * 4 + 8 > field.extra.len()) return error.CorruptFile;
             var row_index: usize = 0;
             for (0..field.docs) |doc| for (0..field.rowCount(@intCast(doc))) |_| {
-                if (formats.getU32(field.extra, 4 + row_index * 4) != doc) return error.CorruptFile;
+                if ((try field.extra.readU32(4 + @as(u64, row_index) * 4)) != doc) return error.CorruptFile;
                 row_index += 1;
             };
-            const start = 4 + count * 4;
-            const len = formats.getU64(field.extra, start);
-            if (len > field.extra.len - start - 8) return error.CorruptFile;
-            const row_reader = try vectors.Reader.init(field.extra[start + 8 ..][0..@intCast(len)]);
+            const start: u64 = 4 + @as(u64, count) * 4;
+            const len = try field.extra.readU64(start);
+            if (len > field.extra.len() - start - 8) return error.CorruptFile;
+            const row_reader = try vectors.Reader.initSource(try field.extra.subSource(start + 8, len));
             const vf = row_reader.field(field.id) orelse return error.CorruptFile;
             if (row_reader.num_docs != count or row_reader.num_fields != 1 or vf.dimensions != field.dimensions or vf.metric != field.metric or vf.datatype != field.datatype) return error.CorruptFile;
             row_index = 0;
+            var unshared_vals: [4096]f32 = undefined;
             for (0..field.docs) |doc| {
-                const row = field.row(@intCast(doc));
-                if (field.shared_rows and row.len != 0 and formats.getU32(row, 4) != row_index) return error.CorruptFile;
+                const row_src = try field.rowSource(@intCast(doc));
+                if (field.shared_rows and row_src.len() != 0 and (try row_src.readU32(4)) != row_index) return error.CorruptFile;
                 for (0..field.rowCount(@intCast(doc))) |r| {
                     if (!row_reader.present(vf, @intCast(row_index))) return error.CorruptFile;
-                    if (!field.shared_rows) for (0..field.dimensions) |dim| if (@as(u32, @bitCast(row_reader.value(vf, @intCast(row_index), dim))) != formats.getU32(row, 4 + (r * field.dimensions + dim) * 4)) return error.CorruptFile;
+                    if (!field.shared_rows) {
+                        const got = (try row_reader.readRowFloats(vf, @intCast(row_index), unshared_vals[0..field.dimensions])) orelse return error.CorruptFile;
+                        for (0..field.dimensions) |dim| {
+                            if (@as(u32, @bitCast(got[dim])) != (try row_src.readU32(4 + @as(u64, r * field.dimensions + dim) * 4))) return error.CorruptFile;
+                        }
+                    }
                     row_index += 1;
                 }
             }
-            var graph_start = start + 8 + @as(usize, @intCast(len));
-            if (field.quantization != .none) {
-                if (field.extra.len - graph_start < 8) return error.CorruptFile;
-                const quantized_len = formats.getU64(field.extra, graph_start);
-                const stride = navigationRowBytes(field.quantization, field.dimensions);
-                if (quantized_len != count * stride + (if (field.quantization == .product8) product.bookBytes(field.dimensions) else @as(usize, 0)) or quantized_len > field.extra.len - graph_start - 8) return error.CorruptFile;
-                const data = field.extra[graph_start + 8 ..][0..@intCast(quantized_len)];
-                if (field.quantization == .product8) try product.validateBook(data[count * stride ..], field.dimensions);
-                for (0..count) |row| {
-                    const at = row * stride;
-                    try validateQuantizedRow(field.quantization, field.dimensions, field.metric, data[at..][0..stride]);
+            var graph_start: u64 = start + 8 + len;
+            if (field.fde_index) {
+                if (field.extra.len() - graph_start < 16 + 8 + 8 + 8) return error.CorruptFile;
+                const hdr = try field.fdeHeader();
+                const mcfg = config_mod.Muvera{
+                    .num_repetitions = hdr.num_repetitions,
+                    .simhash_projections = hdr.simhash_projections,
+                    .projection_dimensions = hdr.projection_dimensions,
+                    .seed = hdr.seed,
+                };
+                mcfg.validate() catch return error.CorruptFile;
+                if (hdr.fde_dimensions != mcfg.fdeDimensionsFor(field.dimensions)) return error.CorruptFile;
+
+                const voff = graph_start + 16;
+                const vlen = try field.extra.readU64(voff);
+                if (vlen > field.extra.len() - voff - 8) return error.CorruptFile;
+                const fde_vr = try vectors.Reader.initSource(try field.extra.subSource(voff + 8, vlen));
+                const fde_vf = fde_vr.field(field.id) orelse return error.CorruptFile;
+                if (fde_vr.num_docs != field.docs or fde_vr.num_fields != 1 or fde_vf.dimensions != hdr.fde_dimensions or fde_vf.metric != .dot or fde_vf.datatype != .float32) return error.CorruptFile;
+                for (0..field.docs) |doc| if (fde_vr.present(fde_vf, @intCast(doc)) != field.present(@intCast(doc))) return error.CorruptFile;
+
+                const qoff = voff + 8 + vlen;
+                if (field.extra.len() - qoff < 8) return error.CorruptFile;
+                const qlen = try field.extra.readU64(qoff);
+                if (qlen > field.extra.len() - qoff - 8) return error.CorruptFile;
+                if (field.quantization == .none) {
+                    if (qlen != 0) return error.CorruptFile;
+                } else {
+                    if (qlen == 0) return error.CorruptFile;
+                    const qr = try Reader.initSource(try field.extra.subSource(qoff + 8, qlen));
+                    const qf = qr.field(field.id) orelse return error.CorruptFile;
+                    if (qr.docs != field.docs or qr.fields != 1 or qf.kind != .dense or qf.dimensions != hdr.fde_dimensions or qf.metric != .dot or qf.datatype != .float32 or qf.quantization != field.quantization) return error.CorruptFile;
+                    for (0..field.docs) |doc| if (qf.present(@intCast(doc)) != field.present(@intCast(doc))) return error.CorruptFile;
                 }
-                graph_start += 8 + @as(usize, @intCast(quantized_len));
+
+                const goff = qoff + 8 + qlen;
+                if (field.extra.len() - goff < 8) return error.CorruptFile;
+                const glen = try field.extra.readU64(goff);
+                if (glen == 0 or glen != field.extra.len() - goff - 8) return error.CorruptFile;
+                const graph = try hnsw_mod.Reader.initSource(try field.extra.subSource(goff + 8, glen));
+                if (graph.num_fields != 1) return error.CorruptFile;
+                try graph.validateVectorSubset(fde_vr);
+                return;
             }
-            if (field.extra.len - graph_start < 8) return error.CorruptFile;
-            const graph_len = formats.getU64(field.extra, graph_start);
-            if (graph_len != field.extra.len - graph_start - 8) return error.CorruptFile;
+            if (field.quantization != .none) {
+                if (field.extra.len() - graph_start < 8) return error.CorruptFile;
+                const quantized_len = try field.extra.readU64(graph_start);
+                const stride = navigationRowBytes(field.quantization, field.dimensions);
+                const book_len: u64 = if (field.quantization == .product8) product.bookBytes(field.dimensions) else 0;
+                if (quantized_len != @as(u64, count) * stride + book_len or quantized_len > field.extra.len() - graph_start - 8) return error.CorruptFile;
+                const q_src = try field.extra.subSource(graph_start + 8, quantized_len);
+                if (field.quantization == .product8) try product.validateBookSource(try q_src.subSource(@as(u64, count) * stride, book_len), field.dimensions);
+                var q_buf: [4128]u8 = undefined;
+                for (0..count) |row| {
+                    const at: u64 = @as(u64, row) * stride;
+                    const q_row: []const u8 = if (q_src.sliceOrNull()) |s| s[@intCast(at)..][0..stride] else blk_qr: {
+                        try q_src.readExact(at, q_buf[0..stride]);
+                        break :blk_qr q_buf[0..stride];
+                    };
+                    try validateQuantizedRow(field.quantization, field.dimensions, field.metric, q_row);
+                }
+                graph_start += 8 + quantized_len;
+            }
+            if (field.extra.len() - graph_start < 8) return error.CorruptFile;
+            const graph_len = try field.extra.readU64(graph_start);
+            if (graph_len != field.extra.len() - graph_start - 8) return error.CorruptFile;
             if (graph_len != 0) {
-                const graph = try hnsw_mod.Reader.init(field.extra[graph_start + 8 ..]);
+                const graph = try hnsw_mod.Reader.initSource(try field.extra.subSource(graph_start + 8, graph_len));
                 const Presence = struct {
                     value: Reader.Field,
                     pub fn present(self: @This(), doc: u32) bool {
@@ -1242,16 +1700,16 @@ test "sparse posting frames preserve byte addresses unaligned starts and live ra
     std.mem.writeInt(u32, image[29..33], @bitCast(@as(f32, 1)), .little);
     std.mem.writeInt(u32, image[33..37], 9, .little);
     std.mem.writeInt(u32, image[37..41], @bitCast(@as(f32, -2)), .little);
-    var field = Reader.Field{ .id = 0, .kind = .sparse, .dimensions = 0, .metric = .dot, .quantization = .none, .datatype = .float32, .docs = 20, .offsets = &.{}, .data = &.{}, .extra = image };
+    var field = Reader.Field{ .id = 0, .kind = .sparse, .dimensions = 0, .metric = .dot, .quantization = .none, .datatype = .float32, .docs = 20, .offsets = .fromSlice(&.{}), .data = .fromSlice(&.{}), .extra = .fromSlice(image) };
     const list = field.postingList(7);
-    const bytes = list.bytes;
+    const bytes = list.bytes.slice;
     const frames = std.mem.bytesAsSlice([8]u8, bytes);
     try std.testing.expectEqual(@as(usize, 2), frames.len);
     try std.testing.expectEqual(@as(usize, 16), bytes.len);
     try std.testing.expect(bytes.ptr == image.ptr + 25);
     try std.testing.expectEqualSlices(u8, bytes, std.mem.sliceAsBytes(frames));
     for ([_]u32{ 0, 6, 8, 99 }) |dimension| {
-        try std.testing.expectEqual(@as(usize, 0), field.postingList(dimension).bytes.len);
+        try std.testing.expectEqual(@as(u64, 0), field.postingList(dimension).bytes.len());
     }
     std.mem.writeInt(u32, image[33..37], 14, .little);
     std.mem.writeInt(u32, image[37..41], 0x7fc00000, .little);
@@ -1259,10 +1717,10 @@ test "sparse posting frames preserve byte addresses unaligned starts and live ra
     try std.testing.expectEqual(@as(u32, 14), std.mem.readInt(u32, frames[1][0..4], .little));
     try std.testing.expectEqual(@as(u32, 0x7fc00000), std.mem.readInt(u32, frames[1][4..8], .little));
     std.mem.writeInt(u32, image[16..20], 0, .little);
-    try std.testing.expectEqual(@as(usize, 0), field.postingList(7).bytes.len);
+    try std.testing.expectEqual(@as(u64, 0), field.postingList(7).bytes.len());
     var empty: [4]u8 = @splat(0);
-    field.extra = &empty;
-    try std.testing.expectEqual(@as(usize, 0), field.postingList(7).bytes.len);
+    field.extra = .fromSlice(&empty);
+    try std.testing.expectEqual(@as(u64, 0), field.postingList(7).bytes.len());
 }
 
 test "sparse narrow postings compress weights per datatype and reject altered payloads" {
@@ -1280,7 +1738,7 @@ test "sparse narrow postings compress weights per datatype and reject altered pa
         const field = reader.field(0).?;
         const varied = field.postingList(7);
         try std.testing.expectEqual(@as(usize, 3), varied.count);
-        try std.testing.expectEqual(3 * sparsePostingStride(datatype), varied.bytes.len);
+        try std.testing.expectEqual(@as(u64, 3 * sparsePostingStride(datatype)), varied.bytes.len());
         try std.testing.expectEqual(@as(u32, 0), varied.doc(0));
         try std.testing.expectEqual(@as(u32, 1), varied.doc(1));
         try std.testing.expectEqual(@as(u32, 2), varied.doc(2));
@@ -1295,7 +1753,7 @@ test "sparse narrow postings compress weights per datatype and reject altered pa
         try std.testing.expectEqual(@as(f32, 3.25), constant.value(0));
         try std.testing.expectEqual(@as(f32, 3.25), constant.value(1));
 
-        const payload_at: usize = @intFromPtr(varied.bytes.ptr) - @intFromPtr(image.items.ptr);
+        const payload_at: usize = @intFromPtr(varied.bytes.slice.ptr) - @intFromPtr(image.items.ptr);
         image.items[payload_at + 4] ^= 1;
         const checksum = image.items.len - 4;
         std.mem.writeInt(u32, image.items[checksum..][0..4], std.hash.crc.@"CRC-32/ISO-HDLC".hash(image.items[0..checksum]), .little);
@@ -1435,16 +1893,8 @@ test "ZS-362 uint8 sparse extreme range f64 step, narrow sparse scoreWithRows pa
         // Compute expected from persisted inverted postings.
         const pl3 = field.postingList(3);
         const pl7 = field.postingList(7);
-        const v3: f32 = switch (dt) {
-            .float16 => @as(f16, @bitCast(formats.getU16(pl3.bytes, 4))),
-            .uint8 => sparseU8Decode(pl3.bytes[4], pl3.params),
-            .float32 => unreachable,
-        };
-        const v7: f32 = switch (dt) {
-            .float16 => @as(f16, @bitCast(formats.getU16(pl7.bytes, 4))),
-            .uint8 => sparseU8Decode(pl7.bytes[4], pl7.params),
-            .float32 => unreachable,
-        };
+        const v3: f32 = pl3.value(0);
+        const v7: f32 = pl7.value(0);
         try std.testing.expectEqual(@as(f32, @floatCast(@as(f64, v3) * 1.0 + @as(f64, v7) * 2.0)), scored);
     }
 
@@ -1478,7 +1928,7 @@ test "ZS-362 uint8 sparse extreme range f64 step, narrow sparse scoreWithRows pa
         for ([_]f32{ 3.5, 4.5, 5.5, 6.5 }) |v| try formats.putU32(&udata, a, @bitCast(v));
         try formats.putU64(&unshared_body, a, udata.items.len);
         try unshared_body.appendSlice(a, udata.items);
-        try unshared_body.appendSlice(a, sf.extra);
+        try unshared_body.appendSlice(a, sf.extra.slice);
         var uimg: std.ArrayList(u8) = .empty;
         defer uimg.deinit(a);
         try formats.writeHeader(&uimg, a, magic);

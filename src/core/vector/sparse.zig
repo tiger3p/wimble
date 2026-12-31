@@ -2,6 +2,7 @@
 const index_mod = @import("../testing/index.zig");
 const contract = @import("search.zig");
 const formats = @import("../storage/formats.zig");
+const io_codec = @import("../storage/io.zig");
 const extra = @import("extra.zig");
 const search = @import("../query/model.zig");
 const execution_mod = @import("../runtime/execution.zig");
@@ -28,24 +29,105 @@ const wide_window_docs = 4096;
 // not change score storage or the scoring-posting counter.
 pub const WindowContents = enum { scores_and_marks, query_overlaps, overlaps_only };
 const Cursor = struct {
-    // Field owns framing; base/remaining + optional block-max summary are pure borrows.
-    base: []const u8,
-    remaining: []const u8,
-    blocks: []const u8,
+    // `.slice` mode borrows `base`, `remaining`, `blocks` directly with 0 overhead.
+    // `.file` mode tracks `pos`..`total` over `file_bytes`/`file_blocks` and caches
+    // the current posting head (`current_doc`) in registers without heap allocation.
+    base: []const u8 = &.{},
+    remaining: []const u8 = &.{},
+    blocks: []const u8 = &.{},
+    file_bytes: ?io_codec.PagedFile = null,
+    file_blocks: ?io_codec.PagedFile = null,
+    pos: usize = 0,
+    total: usize = 0,
+    current_doc: u32 = 0,
     max_pos: f32,
     weight: f32,
     params: extra.SparseU8Params,
-    fn doc(self: Cursor) u32 {
-        return formats.getU32(self.remaining, 0);
+
+    fn fromList(list: extra.Reader.Field.PostingList, weight: f32) !Cursor {
+        if (list.bytes.sliceOrNull()) |bytes| {
+            return .{
+                .base = bytes,
+                .remaining = bytes,
+                .blocks = list.blocks.sliceOrNull() orelse &.{},
+                .total = list.count,
+                .max_pos = list.max_pos,
+                .weight = weight,
+                .params = list.params,
+            };
+        }
+        const pf = list.bytes.file;
+        const pblocks: ?io_codec.PagedFile = switch (list.blocks) {
+            .file => |fb| if (fb.size != 0) fb else null,
+            .slice => null,
+        };
+        var doc_b: [4]u8 = undefined;
+        try pf.readExact(0, &doc_b);
+        return .{
+            .file_bytes = pf,
+            .file_blocks = pblocks,
+            .pos = 0,
+            .total = list.count,
+            .current_doc = formats.getU32(&doc_b, 0),
+            .max_pos = list.max_pos,
+            .weight = weight,
+            .params = list.params,
+        };
     }
+
+    inline fn isDone(self: Cursor) bool {
+        return if (self.file_bytes != null) self.pos >= self.total else self.remaining.len == 0;
+    }
+
+    inline fn remainingCount(self: Cursor, comptime datatype: extra.Datatype) usize {
+        return if (self.file_bytes != null) self.total -| self.pos else self.remaining.len / extra.sparsePostingStride(datatype);
+    }
+
+    inline fn doc(self: Cursor) u32 {
+        return if (self.file_bytes != null) self.current_doc else formats.getU32(self.remaining, 0);
+    }
+
+    fn lastDoc(self: Cursor, datatype: extra.Datatype) !u32 {
+        const stride = extra.sparsePostingStride(datatype);
+        if (self.file_bytes) |pf| {
+            var b: [4]u8 = undefined;
+            try pf.readExact(@as(u64, self.total - 1) * stride, &b);
+            return formats.getU32(&b, 0);
+        }
+        return formats.getU32(self.remaining, self.remaining.len - stride);
+    }
+
     fn advance(self: *Cursor, comptime datatype: extra.Datatype) void {
         self.remaining = self.remaining[extra.sparsePostingStride(datatype)..];
     }
+
     fn position(self: Cursor, comptime datatype: extra.Datatype) usize {
-        return (self.base.len - self.remaining.len) / extra.sparsePostingStride(datatype);
+        return if (self.file_bytes != null) self.pos else (self.base.len - self.remaining.len) / extra.sparsePostingStride(datatype);
     }
+
     const BlockMax = struct { value: f32, steps: usize };
-    fn blockMaxBefore(self: Cursor, comptime datatype: extra.Datatype, end_exclusive: u64) BlockMax {
+    fn blockMaxBefore(self: Cursor, comptime datatype: extra.Datatype, end_exclusive: u64) !BlockMax {
+        if (self.file_bytes != null) {
+            const fb = self.file_blocks orelse return .{ .value = self.max_pos, .steps = 1 };
+            const num_blocks: usize = @intCast(fb.size / 8);
+            var bi = self.pos / extra.sparse_block_len;
+            var max_v: f32 = 0;
+            var steps: usize = 0;
+            var b_buf: [32 * 8]u8 = undefined;
+            while (bi < num_blocks) {
+                const batch: usize = @min(@as(usize, 32), num_blocks - bi);
+                try fb.readExact(@as(u64, bi) * 8, b_buf[0 .. batch * 8]);
+                for (0..batch) |i| {
+                    steps += 1;
+                    const b_last = formats.getU32(&b_buf, i * 8);
+                    const b_max: f32 = @bitCast(formats.getU32(&b_buf, i * 8 + 4));
+                    if (b_max > max_v) max_v = b_max;
+                    if (@as(u64, b_last) + 1 >= end_exclusive) return .{ .value = max_v, .steps = @max(steps, 1) };
+                }
+                bi += batch;
+            }
+            return .{ .value = max_v, .steps = @max(steps, 1) };
+        }
         if (self.blocks.len == 0) return .{ .value = self.max_pos, .steps = 1 };
         const num_blocks = self.blocks.len / 8;
         var bi = self.position(datatype) / extra.sparse_block_len;
@@ -62,8 +144,70 @@ const Cursor = struct {
     }
     /// Skip directly to the first posting with doc >= target without scanning
     /// intervening postings (O(blocks + log(256))). Returns work steps spent.
-    fn skipTo(self: *Cursor, comptime datatype: extra.Datatype, target: u64) usize {
+    fn skipTo(self: *Cursor, comptime datatype: extra.Datatype, target: u64) !usize {
         const stride = extra.sparsePostingStride(datatype);
+        if (self.file_bytes) |pf| {
+            const total = self.total;
+            var pos = self.pos;
+            var steps: usize = 0;
+            var lo: usize = pos;
+            var hi: usize = total;
+            if (self.file_blocks) |fb| {
+                const num_blocks: usize = @intCast(fb.size / 8);
+                var bi = pos / extra.sparse_block_len;
+                var b_buf: [32 * 8]u8 = undefined;
+                var found_block = false;
+                while (bi < num_blocks and !found_block) {
+                    const batch: usize = @min(@as(usize, 32), num_blocks - bi);
+                    try fb.readExact(@as(u64, bi) * 8, b_buf[0 .. batch * 8]);
+                    for (0..batch) |i| {
+                        if (@as(u64, formats.getU32(&b_buf, i * 8)) < target) {
+                            steps += 1;
+                        } else {
+                            bi += i;
+                            found_block = true;
+                            break;
+                        }
+                    }
+                    if (!found_block) bi += batch;
+                }
+                if (!found_block or bi >= num_blocks) {
+                    self.pos = total;
+                    return @max(steps, 1);
+                }
+                const block_start = bi * extra.sparse_block_len;
+                if (block_start > pos) pos = block_start;
+                lo = pos;
+                hi = @min(total, (bi + 1) * extra.sparse_block_len);
+            }
+            const span = hi - lo;
+            var page: [extra.sparse_block_len * 8]u8 = undefined;
+            if (span != 0) {
+                try pf.readExact(@as(u64, lo) * stride, page[0 .. span * stride]);
+                const base_idx = lo;
+                var rel_lo: usize = 0;
+                var rel_hi: usize = span;
+                while (rel_lo < rel_hi) {
+                    steps += 1;
+                    const mid = rel_lo + (rel_hi - rel_lo) / 2;
+                    if (@as(u64, formats.getU32(&page, mid * stride)) < target) rel_lo = mid + 1 else rel_hi = mid;
+                }
+                lo = base_idx + rel_lo;
+                self.pos = lo;
+                if (rel_lo < span) {
+                    self.current_doc = formats.getU32(&page, rel_lo * stride);
+                    return @max(steps, 1);
+                }
+            } else {
+                self.pos = lo;
+            }
+            if (lo < total) {
+                var doc_b: [4]u8 = undefined;
+                try pf.readExact(@as(u64, lo) * stride, &doc_b);
+                self.current_doc = formats.getU32(&doc_b, 0);
+            }
+            return @max(steps, 1);
+        }
         const total = self.base.len / stride;
         var pos = self.position(datatype);
         var steps: usize = 0;
@@ -134,14 +278,13 @@ fn wideWindowSavesWork(posting_count: u64, docs: u32, covered_docs: u64) bool {
     return wide_windows *| wide <= narrow_windows *| narrow and wide_windows < narrow_windows;
 }
 
-fn chooseWideWindow(posting_count: u64, cursors: []const Cursor, datatype: extra.Datatype, docs: u32) bool {
+fn chooseWideWindow(posting_count: u64, cursors: []const Cursor, datatype: extra.Datatype, docs: u32) !bool {
     if (!wideWindowSavesWork(posting_count, docs, docs)) return false;
-    const stride = extra.sparsePostingStride(datatype);
     var first: u32 = std.math.maxInt(u32);
     var last: u32 = 0;
     for (cursors) |cursor| {
         first = @min(first, cursor.doc());
-        last = @max(last, formats.getU32(cursor.remaining, cursor.remaining.len - stride));
+        last = @max(last, try cursor.lastDoc(datatype));
     }
     return first != std.math.maxInt(u32) and wideWindowSavesWork(posting_count, docs, @as(u64, last) - first + 1);
 }
@@ -155,15 +298,8 @@ fn loadCursors(cursors: *std.ArrayList(Cursor), a: A, field: extra.Reader.Field,
         if (weight < 0) non_negative_weights = false;
         const list = field.postingList(dimension);
         posting_count +|= list.count;
-        if (list.blocks.len != 0) has_blocks = true;
-        if (list.count != 0) try cursors.append(a, .{
-            .base = list.bytes,
-            .remaining = list.bytes,
-            .blocks = list.blocks,
-            .max_pos = list.max_pos,
-            .weight = weight,
-            .params = list.params,
-        });
+        if (list.blocks.len() != 0) has_blocks = true;
+        if (list.count != 0) try cursors.append(a, try Cursor.fromList(list, weight));
     }
     return .{ .postings = posting_count, .non_negative_weights = non_negative_weights, .has_blocks = has_blocks };
 }
@@ -190,7 +326,7 @@ pub const Accumulator = struct {
             window_docs
         else
             sparse_window_docs;
-        const try_wide = !use_block_window and chooseWideWindow(loaded.postings, cursors.items, field.datatype, field.docs);
+        const try_wide = !use_block_window and try chooseWideWindow(loaded.postings, cursors.items, field.datatype, field.docs);
         const target_span: u32 = if (try_wide) wide_window_docs else fallback_span;
         const window_alloc = allocWindow(a, target_span) catch |err| blk: {
             if (try_wide and err == error.OutOfMemory) break :blk try allocWindow(a, fallback_span);
@@ -266,7 +402,7 @@ pub const Accumulator = struct {
 
     fn canBatchWindowWork(self: *const Accumulator, comptime datatype: extra.Datatype, work: *const execution_mod.LocalWork) bool {
         var required = @as(usize, self.window_span) +| self.cursors.items.len *| 2;
-        for (self.cursors.items) |cursor| required +|= cursor.remaining.len / extra.sparsePostingStride(datatype);
+        for (self.cursors.items) |cursor| required +|= cursor.remainingCount(datatype);
         return required <= work.limit -| work.used;
     }
 
@@ -304,7 +440,7 @@ pub const Accumulator = struct {
                 var block_steps: usize = 0;
                 for (self.cursors.items) |cursor| {
                     if (cursor.doc() < end) {
-                        const bm = cursor.blockMaxBefore(datatype, end);
+                        const bm = try cursor.blockMaxBefore(datatype, end);
                         window_upper += @as(f64, cursor.weight) * @as(f64, bm.value);
                         block_steps += bm.steps;
                     }
@@ -315,8 +451,8 @@ pub const Accumulator = struct {
                     var skip_steps: usize = 0;
                     for (self.cursors.items) |before| {
                         var cursor = before;
-                        if (cursor.doc() < end) skip_steps += cursor.skipTo(datatype, end);
-                        if (cursor.remaining.len != 0) {
+                        if (cursor.doc() < end) skip_steps += try cursor.skipTo(datatype, end);
+                        if (!cursor.isDone()) {
                             self.cursors.items[keep] = cursor;
                             keep += 1;
                         }
@@ -350,40 +486,83 @@ pub const Accumulator = struct {
         if (batch_work) work.used += initialized else try chargeWork(local_work, uncancelled, work, execution, initialized);
         // Cursors retain the query's sorted dimension order, including negative
         // and zero weights. No positive-only bounds or reordering are used.
+        var page_buf: [extra.sparse_block_len * 8]u8 = undefined;
+        const stride = extra.sparsePostingStride(datatype);
         var remaining: usize = 0;
         for (self.cursors.items) |before| {
             var cursor = before;
-            const bytes_before = cursor.remaining.len;
             const unit_weight = cursor.weight == 1;
             if (batch_work) work.used += 1 else try chargeWork(local_work, uncancelled, work, execution, 1);
-            while (cursor.remaining.len != 0 and cursor.doc() < window.end) : (cursor.advance(datatype)) {
-                if (!batch_work) try chargeWork(local_work, uncancelled, work, execution, 1);
-                // Reread after the execution checkpoint. Frames bind byte
-                // boundaries only; raw values may still have mutable aliases.
-                const offset = cursor.doc() - start;
-                if (scores) {
-                    const value: f32 = switch (datatype) {
-                        .float32 => @bitCast(formats.getU32(cursor.remaining, 4)),
-                        .float16 => @as(f16, @bitCast(formats.getU16(cursor.remaining, 4))),
-                        .uint8 => extra.sparseU8Decode(cursor.remaining[4], cursor.params),
-                    };
-                    // Unit weights are common in sparse queries. Keep this
-                    // decision outside the posting data: LLVM can version the
-                    // cursor loop without changing f64 addition order.
-                    const contribution = if (unit_weight) @as(f64, value) else @as(f64, cursor.weight) * value;
-                    window.scores[offset] += contribution;
-                    window.score_marks[offset] = 1;
+            var consumed: usize = 0;
+            if (cursor.file_bytes) |pf| {
+                while (cursor.pos < cursor.total and cursor.current_doc < window.end) {
+                    const batch: usize = @min(extra.sparse_block_len, cursor.total - cursor.pos);
+                    try pf.readExact(@as(u64, cursor.pos) * stride, page_buf[0 .. batch * stride]);
+                    var i: usize = 0;
+                    while (i < batch) : (i += 1) {
+                        const d = formats.getU32(&page_buf, i * stride);
+                        if (d >= window.end) {
+                            cursor.current_doc = d;
+                            break;
+                        }
+                        if (!batch_work) try chargeWork(local_work, uncancelled, work, execution, 1);
+                        const offset = d - start;
+                        if (scores) {
+                            const value: f32 = switch (datatype) {
+                                .float32 => @bitCast(formats.getU32(&page_buf, i * stride + 4)),
+                                .float16 => @as(f16, @bitCast(formats.getU16(&page_buf, i * stride + 4))),
+                                .uint8 => extra.sparseU8Decode(page_buf[i * stride + 4], cursor.params),
+                            };
+                            const contribution = if (unit_weight) @as(f64, value) else @as(f64, cursor.weight) * value;
+                            window.scores[offset] += contribution;
+                            window.score_marks[offset] = 1;
+                        }
+                        if (overlaps) {
+                            const overlap = &window.score_marks[offset / 8];
+                            const overlap_bit = @as(u8, 1) << @as(u3, @intCast(offset % 8));
+                            if (overlap.* & overlap_bit == 0) overlap.* |= overlap_bit;
+                        }
+                    }
+                    cursor.pos += i;
+                    consumed += i;
+                    if (i < batch) break;
+                    if (cursor.pos < cursor.total) {
+                        var doc_b: [4]u8 = undefined;
+                        try pf.readExact(@as(u64, cursor.pos) * stride, &doc_b);
+                        cursor.current_doc = formats.getU32(&doc_b, 0);
+                    }
                 }
-                if (overlaps) {
-                    const overlap = &window.score_marks[offset / 8];
-                    const overlap_bit = @as(u8, 1) << @as(u3, @intCast(offset % 8));
-                    if (overlap.* & overlap_bit == 0) overlap.* |= overlap_bit;
+            } else {
+                const bytes_before = cursor.remaining.len;
+                while (cursor.remaining.len != 0 and cursor.doc() < window.end) : (cursor.advance(datatype)) {
+                    if (!batch_work) try chargeWork(local_work, uncancelled, work, execution, 1);
+                    // Reread after the execution checkpoint. Frames bind byte
+                    // boundaries only; raw values may still have mutable aliases.
+                    const offset = cursor.doc() - start;
+                    if (scores) {
+                        const value: f32 = switch (datatype) {
+                            .float32 => @bitCast(formats.getU32(cursor.remaining, 4)),
+                            .float16 => @as(f16, @bitCast(formats.getU16(cursor.remaining, 4))),
+                            .uint8 => extra.sparseU8Decode(cursor.remaining[4], cursor.params),
+                        };
+                        // Unit weights are common in sparse queries. Keep this
+                        // decision outside the posting data: LLVM can version the
+                        // cursor loop without changing f64 addition order.
+                        const contribution = if (unit_weight) @as(f64, value) else @as(f64, cursor.weight) * value;
+                        window.scores[offset] += contribution;
+                        window.score_marks[offset] = 1;
+                    }
+                    if (overlaps) {
+                        const overlap = &window.score_marks[offset / 8];
+                        const overlap_bit = @as(u8, 1) << @as(u3, @intCast(offset % 8));
+                        if (overlap.* & overlap_bit == 0) overlap.* |= overlap_bit;
+                    }
                 }
+                consumed = (bytes_before - cursor.remaining.len) / stride;
             }
-            const consumed = (bytes_before - cursor.remaining.len) / extra.sparsePostingStride(datatype);
             if (batch_work) work.used += consumed;
             if (count_postings) self.postings += consumed;
-            if (cursor.remaining.len != 0) {
+            if (!cursor.isDone()) {
                 self.cursors.items[remaining] = cursor;
                 remaining += 1;
             }
@@ -470,21 +649,38 @@ fn scoreSelectedFloat32WithWork(comptime local_work: bool, comptime uncancelled:
     } else if (local_work) {
         try execution.evaluateLocalWork(work);
     } else try execution.evaluateInScope(work);
-    const row = field.row(doc);
-    if (row.len == 0) return error.InvalidVector;
-    const count = field.rowCount(doc);
+    const row_src = try field.rowSource(doc);
+    if (row_src.len() == 0) return error.InvalidVector;
+    const count: usize = try row_src.readU32(0);
     var query_index: usize = 0;
     var row_index: usize = 0;
     var sum: f64 = 0;
+    var chunk: [256 * 8]u8 = undefined;
+    var chunk_base: usize = 0;
+    var chunk_len: usize = 0;
     while (query_index < query.indices.len and row_index < count) {
         try chargeWork(local_work, uncancelled, work, execution, 1);
-        const dimension = formats.getU32(row, 4 + row_index * 8);
+        var dimension: u32 = 0;
+        var val_bits: u32 = 0;
+        if (row_src.sliceOrNull()) |row| {
+            dimension = formats.getU32(row, 4 + row_index * 8);
+            val_bits = formats.getU32(row, 8 + row_index * 8);
+        } else {
+            if (row_index < chunk_base or row_index >= chunk_base + chunk_len) {
+                chunk_base = row_index;
+                chunk_len = @min(@as(usize, 256), count - row_index);
+                try row_src.readExact(4 + @as(u64, chunk_base) * 8, chunk[0 .. chunk_len * 8]);
+            }
+            const rel = (row_index - chunk_base) * 8;
+            dimension = formats.getU32(&chunk, rel);
+            val_bits = formats.getU32(&chunk, rel + 4);
+        }
         if (query.indices[query_index] < dimension) {
             query_index += 1;
         } else if (query.indices[query_index] > dimension) {
             row_index += 1;
         } else {
-            const value: f32 = @bitCast(formats.getU32(row, 8 + row_index * 8));
+            const value: f32 = @bitCast(val_bits);
             sum += @as(f64, query.values[query_index]) * value;
             query_index += 1;
             row_index += 1;
@@ -905,7 +1101,7 @@ test "sparse last address avoids constructing an empty word past u32" {
     std.mem.writeInt(u32, postings[20..24], @bitCast(@as(f32, 1)), .little);
     std.mem.writeInt(u32, postings[24..28], std.math.maxInt(u32) - 1, .little);
     std.mem.writeInt(u32, postings[28..32], @bitCast(@as(f32, 1)), .little);
-    const field = extra.Reader.Field{ .id = 0, .kind = .sparse, .dimensions = 0, .metric = .dot, .quantization = .none, .datatype = .float32, .docs = std.math.maxInt(u32), .offsets = &.{}, .data = &.{}, .extra = &postings };
+    const field = extra.Reader.Field{ .id = 0, .kind = .sparse, .dimensions = 0, .metric = .dot, .quantization = .none, .datatype = .float32, .docs = std.math.maxInt(u32), .offsets = .fromSlice(&.{}), .data = .fromSlice(&.{}), .extra = .fromSlice(&postings) };
     var execution = contract.Execution{ .options = .{ .max_distance_evaluations = 1 } };
     var stats = contract.Stats{};
     var collector = search.TopKCollector.init(a, 1);

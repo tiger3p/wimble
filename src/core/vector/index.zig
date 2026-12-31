@@ -2,6 +2,7 @@
 //! Shared filtering, exact oracle/fallback and final score collection live in IndexReader.
 const hnsw = @import("hnsw.zig");
 const vectors = @import("column.zig");
+const checksum_mod = @import("../storage/checksum.zig");
 const directory = @import("../index/catalog/directory.zig");
 const schema_mod = @import("../model/schema.zig");
 const config_mod = @import("config.zig");
@@ -67,6 +68,7 @@ pub fn build(a: A, dir: *directory.Directory, id: []const u8, vr: vectors.Reader
                 .binary_shortcuts = f.vector_index.quantization == .binary,
                 .quantization = f.vector_index.quantization,
             }),
+            .muvera => return error.InvalidVector,
         }
     }
     if (fields.items.len == 0) return;
@@ -87,9 +89,10 @@ pub fn build(a: A, dir: *directory.Directory, id: []const u8, vr: vectors.Reader
 pub const Field = union(Algorithm) {
     flat: void,
     hnsw: struct { reader: hnsw.Reader, field: hnsw.Reader.Field },
+    muvera: void,
     pub fn estimatedVisits(self: Field, k: usize, options: Options) u64 {
         return switch (self) {
-            .flat => 0,
+            .flat, .muvera => 0,
             .hnsw => |index| @as(u64, @max(k, options.ef_search)) * index.field.count,
         };
     }
@@ -97,20 +100,20 @@ pub const Field = union(Algorithm) {
     /// Graph navigation may visit ineligible nodes; those are never returned.
     pub fn searchControlledPrepared(self: Field, a: A, vr: anytype, vf: vectors.Reader.Field, query: *const vectors.PreparedScorer, eligible: contract.Eligibility, k: usize, options: Options, execution: *contract.Execution) !Outcome {
         return switch (self) {
-            .flat => error.NoApproximateIndex,
+            .flat, .muvera => error.NoApproximateIndex,
             .hnsw => |index| hnsw.searchControlledPrepared(a, index.reader, index.field, vr, vf, query, eligible, k, options, execution),
         };
     }
     pub fn searchControlledScored(self: Field, a: A, eligible: contract.Eligibility, k: usize, options: Options, execution: *contract.Execution, scorer: anytype) !Outcome {
         return switch (self) {
-            .flat => error.NoApproximateIndex,
+            .flat, .muvera => error.NoApproximateIndex,
             .hnsw => |index| hnsw.searchControlledScored(a, index.reader, index.field, eligible, k, options, execution, scorer),
         };
     }
 };
 
 pub const Reader = struct {
-    mapping: ?directory.MappedFile = null,
+    file: directory.BlockReader = .{},
     implementation: union(enum) { none, hnsw: hnsw.Reader } = .none,
     pub fn open(dir: *directory.Directory, id: []const u8, has_index: bool, vr: ?vectors.Reader, schema: *const Schema) !Reader {
         var self = Reader{};
@@ -118,8 +121,8 @@ pub const Reader = struct {
         if (has_index and !needsIndex(schema)) return error.CorruptFile;
         if (!has_index) return self;
         const values = vr orelse return error.CorruptFile;
-        self.mapping = try dir.mapSegmentFile(id, directory.ext_graph);
-        const graph = try hnsw.Reader.init(self.mapping.?.bytes());
+        self.file = try dir.openBlockReader(id, directory.ext_graph);
+        const graph = try hnsw.Reader.initSource(self.file.byteSource());
         try graph.validateVectorSubset(values);
         var count: usize = 0;
         for (schema.fields.items, 0..) |f, fid| {
@@ -132,6 +135,7 @@ pub const Reader = struct {
                     if (stored_field.m != f.vector_index.hnsw.m or stored_field.binary_shortcuts != (f.vector_index.quantization == .binary)) return error.CorruptFile;
                     count += 1;
                 },
+                .muvera => return error.CorruptFile,
             }
         }
         if (count != graph.num_fields) return error.CorruptFile;
@@ -139,11 +143,23 @@ pub const Reader = struct {
         return self;
     }
     pub fn deinit(self: *Reader) void {
-        if (self.mapping) |*map| map.destroy();
+        self.file.close();
         self.* = .{};
     }
+    pub fn isMapped(self: *const Reader) bool {
+        return self.file.isMapped();
+    }
     pub fn integrityBytes(self: *const Reader) ?[]const u8 {
-        return if (self.mapping) |*map| map.bytes() else null;
+        return switch (self.implementation) {
+            .none => null,
+            .hnsw => self.file.slice(),
+        };
+    }
+    pub fn integrityReceipt(self: *const Reader) ?checksum_mod.Receipt {
+        return switch (self.implementation) {
+            .none => null,
+            .hnsw => |graph| graph.integrityReceipt(),
+        };
     }
     pub fn field(self: Reader, fid: u16, config: Config) !?Field {
         if (config.algorithm == .flat) return .flat;

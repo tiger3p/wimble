@@ -37,7 +37,7 @@ Burnish를 개발하면서, 메모리 할당과 I/O, 취소 제어, 파일 레�
 | --- | --- |
 | **필드 타입** | `text`, `string` (keyword), `u64`, `i64`, `f64`, `f32`, `boolean`, `date`, `binary`, `ip`, `point` / `i64_point` / `u64_point`, `geo_point`, `geo_shape`, `json`, `vector` (Dense / Sparse / Multi-Dense) |
 | **쿼리와 랭킹** | Boolean(`AND`/`OR`/`NOT`), Phrase와 Slop, Interval과 Span, Prefix, Fuzzy, Regex DFA, 숫자·날짜·IP·공간 범위, JSON 경로 쿼리, Block-Max WAND/BMW 가지치기, BM25 및 커스텀 스코어러, 하이라이팅, 자동완성(Suggest), GBDT 리랭킹 |
-| **벡터와 하이브리드** | Exact Scan, HNSW(FP32 / scalar8 / binary 양자화), Multi-Dense, Sparse WAND, RRF 및 가중 결합 하이브리드 검색 |
+| **벡터와 하이브리드** | Exact Scan, HNSW(FP32 / scalar8 / binary / product8 / rotated4 양자화), Multi-Dense(MUVERA FDE + 정확 MaxSim 리스코어링), Sparse WAND/IDF, `on_disk` 제로-`mmap` 리스코어링, RRF 및 가중 결합 하이브리드 검색 |
 | **컬럼과 부분 갱신** | Fast DocValues, 선택적 `filter_index`, 다중 필드 정렬, 키셋 페이지네이션, 본문 재색인 없는 COW `ValueImage` / `PreparedRow` 컬럼 업데이트 |
 | **집계(Aggregation)** | Terms, Numeric Stats, Ranges, Histogram, Date Histogram(IANA 타임존), t-digest Percentiles, HyperLogLog Cardinality, Top Hits, Composite, Pipeline |
 | **다국어 분석** | 조합 가능한 `CharFilter -> Tokenizer -> TokenFilter` 파이프라인, 유니코드 토크나이징, Snowball 어간 추출, 동의어, n-gram/edge-n-gram, 내장 CJK 분석, 버전 관리되는 외부 `Provider` API, C ABI v1 플러그인 헤더, 옵션 `bmo-ko` 통합 |
@@ -87,20 +87,21 @@ Python, CLI, MCP, C, Zig 어디서든 바로 설치해 쓸 수 있습니다.
   ```
 - **Zig 패키지 (Zig `0.17.1`, 순수 Zig · C 의존성 0)**:
   ```sh
-  zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
+  zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
   ```
 
 ---
 
-## 현재 범위와 한계 (`v0.2.2`)
+## 현재 범위와 한계 (`v0.3.0`)
 
-아직 `0.2.2` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
+아직 `0.3.0` 단계입니다. 도입하기 전에 아래 사항을 함께 살펴봐 주세요.
 
 - **포맷과 API 변경 가능성**: `v1.0.0` 전까지는 온디스크 세그먼트 포맷과 공개 Zig API가 바뀔 수 있습니다.
 - **단일 샤드 전용**: 복제, 합의, 라우팅, 네트워크 서버 기능은 상위 계층에 맡깁니다.
-- **메모리 상주 벡터 그래프**: 역색인, 원문 저장소, 전 컬럼·공간 KD-트리·COW 오버레이·필터 인덱스는 모두 `mmap` 없는 위치 기반 블록 페이징(`Directory.paged_blocks`)을 지원하지만, 활성 벡터 컬럼과 HNSW 그래프는 지연 시간을 위해 RAM 상주형으로 동작합니다.
+- **벡터 블록 페이징과 디스크 그래프의 구분**: 이제 `.vector`, `.hnsw`, `.vextra`를 포함한 모든 세그먼트 파일이 `mmap` 없는 위치 기반 페이징(`Directory.paged_blocks`, 평문 모드에서는 선택적 `vector_index.on_disk = true`)을 지원합니다. 덕분에 암호화 스토리지 백엔드나 RAM보다 큰 코퍼스에서도 파일 전체 `mmap` 없이 동작하지만, HNSW 그래프 탐색 자체는 DiskANN 같은 디스크 전용 그래프 레이아웃이 아니라 OS 페이지 캐시 또는 유저스페이스 블록 캐시에 의존하는 랜덤 읽기 특성임을 염두에 두어야 합니다.
+- **멀티벡터 저장 비용**: `algorithm = .muvera`는 가변 길이 `multi_dense` 토큰 행렬을 고정 차원 FDE 벡터(기본 `2,560`차원, 문서당 `float32` `10 KiB`)로 인코딩하고 정확 MaxSim 리스코어링용 원본 토큰 행도 함께 보관합니다. 색인 용량이 추가되는 대신 수백~수천 배 빠른 색인과 밀리초대 검색을 얻는 구조입니다.
 - **Zig 버전**: 현재 **Zig `0.17.1`**([`mise.toml`](mise.toml)) 기준으로 빌드하고 테스트합니다.
-- **대규모 디스크 I/O 구간**: 850개 이상의 테스트와 위키·벡터 데이터로 검증하고 있지만([`docs/benchmarks.ko.md`](docs/benchmarks.ko.md)), 수억 건 규모로 RAM을 크게 넘는 디스크 I/O 환경은 더 많은 실전 검증이 필요합니다.
+- **대규모 디스크 I/O 구간**: 870개 이상의 테스트와 위키·벡터 데이터로 검증하고 있지만([`docs/benchmarks.ko.md`](docs/benchmarks.ko.md)), 수억 건 규모로 RAM을 크게 넘는 디스크 I/O 환경은 더 많은 실전 검증이 필요합니다.
 - **`bmo-ko` 선택 사용 시**: 기본 `wimble` 패키지는 100% 순수 Zig(C 의존성 0)입니다. `-Dbmo_ko=true`를 켤 때만 [`tiger3p/bmo-ko`](https://github.com/tiger3p/bmo-ko)를 lazy 의존성으로 받아 프리빌드 `libbmo`를 링크합니다(`libc`도 이때만 필요).
 
 ---
@@ -112,7 +113,7 @@ Python, CLI, MCP, C, Zig 어디서든 바로 설치해 쓸 수 있습니다.
 **Zig `0.17.1`**이 필요합니다.
 
 ```sh
-zig fetch --save git+https://github.com/tiger3p/wimble#v0.2.2
+zig fetch --save git+https://github.com/tiger3p/wimble#v0.3.0
 ```
 
 `build.zig`에 모듈을 연결합니다:
@@ -197,7 +198,7 @@ const hybrid_hits = try reader.hybrid(arena, lexical, embedding, &query_vec, 3, 
 
 ### 4. Python, CLI, C ABI, MCP
 
-- **Python (`bindings/python/`)**: `include/wimble.h` 바이너리 C ABI v1을 직접 호출하는 `cp311-abi3` 네이티브 C 확장입니다. 핫패스에서 JSON 직렬화·파싱을 거치지 않으며, `float32`/`uint32` 버퍼 프로토콜(`numpy.ndarray`, `array('f')`, `memoryview`) 제로카피 전달, GIL 해제, 락프리 동시 `Reader`, `PreparedQuery`를 지원합니다. Apple M1(`ReleaseFast`, 10,000건, 128차원 HNSW) 실측 기준 `search_prepared(fetch_docs=False)` p50 `26.2 us`, `agg_stats` p50 `7.1 us`, 128차원 `knn` p50 `318 us`, 4스레드 병렬 처리량 `66,100 QPS`입니다. 자세한 사용법은 [`bindings/python/README.md`](bindings/python/README.md)에 있습니다.
+- **Python (`bindings/python/`)**: `include/wimble.h` 바이너리 C ABI v1을 직접 호출하는 `cp311-abi3` 네이티브 C 확장입니다. 핫패스에서 JSON 직렬화·파싱을 거치지 않으며, 1차원 및 2차원 `(rows, dim)` `float32`/`uint32` 버퍼 프로토콜(`numpy.ndarray`, `array('f')`, `memoryview`) 제로카피 전달(Dense·Sparse·MUVERA 멀티벡터 지원), GIL 해제, 락프리 동시 `Reader`, `PreparedQuery`를 지원합니다. Apple M1(`ReleaseFast`, 10,000건, 128차원 HNSW) 실측 기준 `search_prepared(fetch_docs=False)` p50 `26.2 us`, `agg_stats` p50 `7.1 us`, 128차원 `knn` p50 `318 us`, 4스레드 병렬 처리량 `66,100 QPS`입니다. 자세한 사용법은 [`bindings/python/README.md`](bindings/python/README.md)에 있습니다.
 - **CLI (`wimble`)**: C 의존성 없는 순수 Zig 바이너리입니다(`init`, `add`, `search`, `knn`, `hybrid`, `delete`, `optimize`, `stats`, `schema`, `check`, `version`).
 - **C ABI v1 (`include/wimble.h`, `libwimble`)**: 락프리 `WimbleReader`, 스레드별 재사용 `WimbleWorkspace`, `WimblePreparedQuery`, 바이너리 `WimbleFieldInput` / `const float*` 벡터 호출을 제공합니다(`zig build c-lib`).
 - **MCP (`tools/mcp/`)**: 외부 npm 의존성 없는 stdio 서버(`npx -y wimble-mcp`)로 로컬 인덱스 생성, 문서 적재, BM25/KNN/하이브리드 검색, 최적화, 무결성 검사를 제공합니다. 자세한 내용은 [`tools/mcp/README.md`](tools/mcp/README.md)를 참고하세요.

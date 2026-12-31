@@ -200,8 +200,21 @@ class Reader:
         mode: int | str | VectorMode = VectorMode.AUTOMATIC,
         fetch_docs: bool = True,
     ) -> list[tuple[Any, ...]]:
-        """Run dense float32 KNN search (zero-copy for float32 NumPy / array('f') / memoryview)."""
+        """Run dense, sparse, or multi-vector (MUVERA) search (zero-copy for 1-D and 2-D float32 buffers)."""
         return self._raw.knn(field, vector, filter, limit, _parse_mode(mode), fetch_docs)
+
+    def multi_knn(
+        self,
+        field: str | int,
+        matrix: Any,
+        *,
+        filter: str = "",
+        limit: int = 10,
+        mode: int | str | VectorMode = VectorMode.AUTOMATIC,
+        fetch_docs: bool = True,
+    ) -> list[tuple[Any, ...]]:
+        """Run 2-D `(rows, dim)` multi-vector search (MUVERA / MaxSim; zero-copy for 2-D float32 NumPy / memoryview)."""
+        return self._raw.multi_knn(field, matrix, filter, limit, _parse_mode(mode), fetch_docs)
 
     def sparse_search(
         self,
@@ -466,12 +479,19 @@ class Index:
         mode: int | str | VectorMode = VectorMode.AUTOMATIC,
         fetch_docs: bool = True,
     ) -> list[tuple[Any, ...]]:
-        if isinstance(vector, Mapping) and "indices" in vector:
-            return self.reader.sparse_search(
-                field, vector["indices"], vector["values"],
-                filter=filter, limit=limit, mode=mode, fetch_docs=fetch_docs,
-            )
         return self.reader.knn(field, vector, filter=filter, limit=limit, mode=mode, fetch_docs=fetch_docs)
+
+    def multi_knn(
+        self,
+        field: str | int,
+        matrix: Any,
+        *,
+        filter: str = "",
+        limit: int = 10,
+        mode: int | str | VectorMode = VectorMode.AUTOMATIC,
+        fetch_docs: bool = True,
+    ) -> list[tuple[Any, ...]]:
+        return self.reader.multi_knn(field, matrix, filter=filter, limit=limit, mode=mode, fetch_docs=fetch_docs)
 
     def hybrid(
         self,
