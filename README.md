@@ -48,20 +48,20 @@ For segment file layouts and internal execution flow, see [`ARCHITECTURE.md`](AR
 
 ## Benchmarks (summary)
 
-Single-shard measurements on 127,284 English Wikipedia articles (`1.75 GB` raw body, Apple M1 16 GiB, `4t_256m`, median of 2 interleaved passes, `oracle_errors = 0`).
+Single-shard measurements on 127,284 English Wikipedia articles (`1.75 GB` raw body, Apple M1 16 GiB, `4t_256m`, median of 2 interleaved passes, `oracle_errors = 0`, Wimble `v0.3.1`).
 
-| Metric | Wimble (`10 segs`) | Tantivy 0.27.0 (`5 segs`) | Lucene 10.5.2 (`8 segs`) |
+| Metric | Wimble `v0.3.1` (`10 segs`) | Tantivy 0.27.0 (`5 segs`) | Lucene 10.5.2 (`8 segs`) |
 | --- | ---: | ---: | ---: |
-| Indexing `commit / drained` | 19.2 / 19.2 s | 18.1 / 22.4 s | 34.3 / 41.3 s |
-| Indexing Peak RSS (`4t` / `1t`) | 679 / 301 MiB | 1,441 / 1,098 MiB | 3,172 / 2,374 MiB |
-| Single term (`science`, 13.5K hits) | 26.4 us | 61.2 us | 80.2 us |
-| Phrase (`"united states"`, 57.3K hits) | 4.96 ms | 5.77 ms | 6.29 ms |
-| Range + term (`range_and_term`, 17K hits) | 398 us | 707 us | 656 us |
-| Fuzzy (`fuzzy1_histry`, 36.9K hits) | 1.32 ms | 6.20 ms | 2.23 ms |
-| Numeric `stats` / `histogram` (36.9K hits) | 112 / 139 us | 159 / 195 us | 320 / 357 us |
-| Stored fetch (`title` + `body`, Top-10) | 90.7 us | 217.7 us | 1,462 us |
+| Indexing `commit / drained` | 20.2 / 20.2 s | 18.9 / 23.2 s | 33.8 / 41.5 s |
+| Indexing Peak RSS (`4t` / `1t`) | 667 / 301 MiB | 1,469 / 1,014 MiB | 3,089 / 2,204 MiB |
+| Single term (`science`, 13.5K hits) | 27.6 us | 61.2 us | 83.6 us |
+| Phrase (`"united states"`, 57.3K hits) | 4.94 ms | 5.79 ms | 5.88 ms |
+| Range + term (`range_and_term`, 17K hits) | 407 us | 718 us | 614 us |
+| Fuzzy (`fuzzy1_histry`, 36.9K hits) | 1.42 ms | 6.36 ms | 2.13 ms |
+| Numeric `stats` / `histogram` (36.9K hits) | 117 / 145 us | 159 / 194 us | 310 / 358 us |
+| Stored fetch (`title` + `body`, Top-10) | 94.4 us | 221.1 us | 1,190 us |
 
-At `4t_256m`, Wimble leads on 19/27 queries vs Tantivy (`1t_256m`: 21/27) and 25/27 vs Lucene. It trails on some OR, 3–4 term AND, and prefix queries (`prefix_scien`, `or_4term_wand`), and its on-disk index (`1,844 MiB`) is 7.7–9.4% larger. Full 27-query tables, setup details, and unmeasured ranges are in [`docs/benchmarks.md`](docs/benchmarks.md).
+At `4t_256m`, Wimble leads on 19/27 queries vs Tantivy, 25/27 vs natural multi-segment Lucene, and 22/27 vs force-merged 1-segment Lucene. It trails on some OR, 3–4 term AND, and prefix queries (`prefix_scien`, `or_4term_wand`), and its on-disk index (`1,844 MiB`) is 7.7–9.4% larger. Full 27-query tables, setup details, and unmeasured ranges are in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ---
 

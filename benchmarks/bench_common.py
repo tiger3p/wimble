@@ -11,11 +11,17 @@ def default_out(filename: str) -> str:
 
 
 def dir_bytes(path: str) -> int:
+    """Return actual on-disk allocated bytes (st_blocks * 512, matching `du`),
+    falling back to apparent size on platforms without st_blocks."""
     total = 0
     for root, _, files in os.walk(path):
         for fn in files:
             try:
-                total += os.path.getsize(os.path.join(root, fn))
+                st = os.stat(os.path.join(root, fn))
+                if hasattr(st, "st_blocks"):
+                    total += st.st_blocks * 512
+                else:
+                    total += st.st_size
             except OSError:
                 pass
     return total

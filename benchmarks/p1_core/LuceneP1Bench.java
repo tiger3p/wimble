@@ -176,8 +176,8 @@ public final class LuceneP1Bench {
                 long fetchedBytes = 0;
                 for (ScoreDoc sd : td.scoreDocs) {
                     Document d = sf.document(sd.doc, SOURCE_FIELD_SET);
-                    fetchedBytes += d.get("title").getBytes(StandardCharsets.UTF_8).length;
-                    fetchedBytes += d.get("body").getBytes(StandardCharsets.UTF_8).length;
+                    fetchedBytes += d.get("title").length();
+                    fetchedBytes += d.get("body").length();
                 }
                 out.extraMetric = fetchedBytes;
             }

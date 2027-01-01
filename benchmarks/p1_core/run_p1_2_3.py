@@ -26,7 +26,7 @@ OUT_JSON = bc.default_out("p1_2_3_results.json")
 dir_bytes = bc.dir_bytes
 parse_time_l = bc.parse_time_l
 
-WIMBLE_BIN = os.path.join(FIXTURE_DIR, "wimble_p1_bench")
+WIMBLE_BIN = os.environ.get("WIMBLE_P1_BIN", os.path.join(FIXTURE_DIR, "wimble_p1_bench"))
 TANTIVY_BIN = os.path.join(REPO, "benchmarks/p1_core/tantivy_p1/target/release/tantivy-p1-bench")
 ES_HOME = os.environ.get("WIMBLE_ES_HOME", os.path.join(REPO, ".work/comparison/elasticsearch-9.5.6"))
 JAVA_BIN = os.path.join(ES_HOME, "jdk.app/Contents/Home/bin/java")
@@ -34,37 +34,7 @@ ES_LIB = os.path.join(ES_HOME, "lib")
 LUCENE_CLASSES = os.path.join(FIXTURE_DIR, "lucene-classes")
 LUCENE_CP = ":".join([LUCENE_CLASSES] + sorted(glob.glob(os.path.join(ES_LIB, "lucene-*.jar"))))
 
-DOC_COUNT = 127274
-
-
-def dir_bytes(path):
-    total = 0
-    for root, _, files in os.walk(path):
-        for f in files:
-            p = os.path.join(root, f)
-            try:
-                total += os.path.getsize(p)
-            except OSError:
-                pass
-    return total
-
-
-def parse_time_l(stderr_text):
-    user_s = sys_s = real_s = 0.0
-    max_rss_bytes = 0
-    m = re.search(r"([0-9.]+)\s+real\s+([0-9.]+)\s+user\s+([0-9.]+)\s+sys", stderr_text)
-    if m:
-        real_s, user_s, sys_s = float(m.group(1)), float(m.group(2)), float(m.group(3))
-    m_rss = re.search(r"(\d+)\s+maximum resident set size", stderr_text)
-    if m_rss:
-        max_rss_bytes = int(m_rss.group(1))
-    return {
-        "real_s": real_s,
-        "user_s": user_s,
-        "sys_s": sys_s,
-        "cpu_s": round(user_s + sys_s, 3),
-        "rss_mib": round(max_rss_bytes / (1024 * 1024), 2),
-    }
+DOC_COUNT = 127284
 
 
 def extract_json_line(text):
@@ -242,8 +212,7 @@ def main():
 
     # --- Phase 1: P1-2 Ingest Matrix (iters=0, interleaved forward & reverse) ---
     ingest_configs = [
-        ("1t_64m", 1, 64),
-        ("4t_64m", 4, 64),
+        ("1t_256m", 1, 256),
         ("4t_256m", 4, 256),
     ]
     engines = ["wimble_head", "tantivy_0_27", "lucene_10_5"]
@@ -254,6 +223,7 @@ def main():
                 print(f"[P1-2] {cfg_name} pass={pass_idx} engine={eng} ...", flush=True)
                 res = run_engine(eng, workers, ram_mb, iters=0, force_merge=0)
                 res["config"] = cfg_name
+                res["runner_engine"] = eng
                 res["pass"] = pass_idx
                 results["ingest_matrix"].append(res)
                 print(
@@ -299,7 +269,7 @@ def main():
     print("\n=== P1-2 INGEST SUMMARY (median of 2 passes) ===")
     for cfg_name, _, _ in ingest_configs:
         for eng in engines:
-            rows = [r for r in results["ingest_matrix"] if r["config"] == cfg_name and r["engine"] == eng]
+            rows = [r for r in results["ingest_matrix"] if r["config"] == cfg_name and r.get("runner_engine") == eng]
             if not rows:
                 continue
             med_ms = statistics.median([r["drained_ms"] for r in rows])
